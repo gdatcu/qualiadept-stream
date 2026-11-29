@@ -66,7 +66,7 @@ curl -fsSL https://raw.githubusercontent.com/gdatcu/qualiadept-stream/main/oracl
 
 echo "==> 4. Installing A Fost Odata indexer & systemd timer"
 sudo mkdir -p /mnt/gdrive /mnt/afostodata /opt/streaming/afostodata/by-id
-sudo chown -R ubuntu:ubuntu /mnt/afostodata /opt/streaming/afostodata || true
+sudo chown -R ubuntu:ubuntu /opt/streaming/afostodata || true
 curl -fsSL https://raw.githubusercontent.com/gdatcu/qualiadept-stream/main/oracle-vm/sync-afostodata-index.sh \
   | sudo tee /usr/local/bin/sync-afostodata-index.sh >/dev/null
 sudo chmod +x /usr/local/bin/sync-afostodata-index.sh
@@ -95,7 +95,9 @@ if ! mountpoint -q /mnt/afostodata; then
   sudo systemctl restart rclone-afostodata
 fi
 sleep 2
-sudo /usr/local/bin/sync-afostodata-index.sh || true
+if [ ! -s /opt/streaming/afostodata/manifest.json ]; then
+  sudo /usr/local/bin/sync-afostodata-index.sh || true
+fi
 cd /opt/streaming
 sudo docker compose up -d --force-recreate
 sudo docker exec caddy caddy reload --config /etc/caddy/Caddyfile >/dev/null 2>&1 || true
