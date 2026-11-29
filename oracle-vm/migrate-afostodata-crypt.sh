@@ -50,17 +50,18 @@ echo "    (Press Ctrl+C within 5s to abort, or wait to continue...)"
 sleep 5
 
 echo "==> 3. Server-to-server encrypted copy (read-only on source, non-destructive)..."
-rclone --config "$RCLONE_CONF" copy "gdrive:" "$CRYPT_REMOTE" \
-  --drive-root-folder-id "$SRC_FOLDER_ID" \
-  --transfers 8 \
+rclone --config "$RCLONE_CONF" copy "gdrive,root_folder_id=${SRC_FOLDER_ID}:" "$CRYPT_REMOTE" \
+  --transfers 6 \
   --checkers 8 \
+  --tpslimit 5 \
+  --tpslimit-burst 5 \
+  --drive-pacer-min-sleep 100ms \
   --drive-chunk-size 64M \
   --stats 5s \
   -P
 
 echo "==> 4. Verifying 100% file count and decrypted sizes with rclone check..."
-rclone --config "$RCLONE_CONF" check "gdrive:" "$CRYPT_REMOTE" \
-  --drive-root-folder-id "$SRC_FOLDER_ID" \
+rclone --config "$RCLONE_CONF" check "gdrive,root_folder_id=${SRC_FOLDER_ID}:" "$CRYPT_REMOTE" \
   --one-way \
   --size-only
 
