@@ -10,7 +10,7 @@ ExecStart=/usr/bin/rclone mount gdrive: /mnt/gdrive \
   --allow-other \
   --read-only \
   --vfs-cache-mode full \
-  --vfs-cache-max-size 80G \
+  --vfs-cache-max-size 70G \
   --vfs-cache-min-free-space 25G \
   --vfs-cache-max-age 48h \
   --vfs-read-chunk-size 8M \

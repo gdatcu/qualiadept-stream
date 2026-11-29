@@ -1,0 +1,11 @@
+[Unit]
+Description=Rebuild A Fost Odata by-id symlink index & manifest.json
+After=network-online.target rclone-afostodata.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/sync-afostodata-index.sh
+
+[Install]
+WantedBy=multi-user.target
