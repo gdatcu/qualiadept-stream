@@ -14,6 +14,18 @@ services:
         read_only: true
         bind:
           propagation: rslave
+      - type: bind
+        source: /mnt/media-enc
+        target: /media-enc
+        read_only: true
+        bind:
+          propagation: rslave
+      - type: bind
+        source: /mnt/vault
+        target: /vault
+        read_only: true
+        bind:
+          propagation: rslave
     # Keep live HLS transcode segments in 6 GB of RAM (out of 24 GB VM RAM):
     # faster startup, zero SSD wear, and transcoding can NEVER fill up the OS disk or lock jellyfin.db.
     tmpfs:
