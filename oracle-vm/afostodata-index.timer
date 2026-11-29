@@ -1,0 +1,10 @@
+[Unit]
+Description=Periodic refresh of A Fost Odata by-id index & manifest.json
+
+[Timer]
+OnBootSec=45s
+OnUnitActiveSec=30m
+Persistent=true
+
+[Install]
+WantedBy=timers.target

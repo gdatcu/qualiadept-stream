@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import {
   Bookmark,
+  BookOpen,
   Crown,
   Download,
   Film,
@@ -151,6 +152,16 @@ export const Navbar: React.FC<NavbarProps> = ({
                   )}
                 </button>
               ))}
+              <a
+                href="https://afostodata.qualiadept.eu"
+                target="_blank"
+                rel="noopener noreferrer"
+                title="A Fost Odată — Cărți Audio & eBooks"
+                className="ml-1 flex items-center gap-1.5 rounded-lg border border-amber-400/25 bg-amber-500/10 px-3 py-1.5 text-xs font-semibold text-amber-200 transition hover:border-amber-400/50 hover:bg-amber-500/20 hover:text-white"
+              >
+                <BookOpen className="h-3.5 w-3.5 text-amber-400" />
+                <span>{t.navAudiobooks}</span>
+              </a>
             </nav>
           )}
         </div>
@@ -380,6 +391,19 @@ export const Navbar: React.FC<NavbarProps> = ({
                         <Crown className={isTv ? 'h-5 w-5 text-amber-400' : 'h-4 w-4 text-amber-400'} />
                         {t.manageFamilyAccounts}
                       </button>
+                    )}
+
+                    {!isTv && (
+                      <a
+                        href="https://afostodata.qualiadept.eu"
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        onClick={() => setProfileMenuOpen(false)}
+                        className="flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left text-xs font-semibold text-amber-200 transition hover:bg-amber-500/15"
+                      >
+                        <BookOpen className="h-4 w-4 text-amber-400" />
+                        <span>A Fost Odată ({t.navAudiobooks})</span>
+                      </a>
                     )}
 
                     {isNativeApp && (

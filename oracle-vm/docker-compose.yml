@@ -39,6 +39,13 @@ services:
       - /opt/streaming/Caddyfile:/etc/caddy/Caddyfile:ro
       - /opt/streaming/caddy/data:/data
       - /opt/streaming/caddy/config:/config
+      - /opt/streaming/afostodata:/srv/afostodata:ro
+      - type: bind
+        source: /mnt/afostodata
+        target: /mnt/afostodata
+        read_only: true
+        bind:
+          propagation: rslave
     logging:
       driver: json-file
       options:

@@ -1,3 +1,28 @@
 media.qualiadept.eu {
+    handle_path /afostodata/* {
+        @preflight method OPTIONS
+        header Access-Control-Allow-Origin *
+        header Access-Control-Allow-Methods "GET, HEAD, OPTIONS"
+        header Access-Control-Allow-Headers "Range, Content-Type, Accept"
+        header Access-Control-Expose-Headers "Content-Length, Content-Range, Accept-Ranges, Content-Type"
+        respond @preflight 204
+
+        @download query dl=1
+        header @download Content-Disposition "attachment"
+
+        @m4b path *.m4b
+        header @m4b Content-Type "audio/mp4"
+
+        @manifest path /manifest.json
+        header @manifest Cache-Control "public, max-age=120"
+
+        @media path /by-id/*
+        header @media Cache-Control "public, max-age=86400"
+        header @media Accept-Ranges "bytes"
+
+        root * /srv/afostodata
+        file_server
+    }
+
     reverse_proxy jellyfin:8096
 }

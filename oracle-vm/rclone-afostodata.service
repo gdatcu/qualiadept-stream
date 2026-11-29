@@ -1,0 +1,32 @@
+[Unit]
+Description=Rclone Mount A Fost Odata (Google Drive Audiobooks & eBooks)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=notify
+User=ubuntu
+ExecStart=/usr/bin/rclone mount gdrive: /mnt/afostodata \
+  --drive-root-folder-id 1wyRbBtsdVaUTrVIKwQ2n1DbQGfr5Mskx \
+  --cache-dir /home/ubuntu/.cache/rclone-afostodata \
+  --allow-other \
+  --read-only \
+  --vfs-cache-mode full \
+  --vfs-cache-max-size 40G \
+  --vfs-cache-min-free-space 25G \
+  --vfs-cache-max-age 168h \
+  --vfs-read-chunk-size 4M \
+  --vfs-read-chunk-size-limit 64M \
+  --vfs-read-ahead 64M \
+  --vfs-fast-fingerprint \
+  --dir-cache-time 24h \
+  --buffer-size 16M \
+  --transfers 8 \
+  --drive-pacer-min-sleep 10ms \
+  --poll-interval 2m
+ExecStop=/bin/fusermount -uz /mnt/afostodata
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
