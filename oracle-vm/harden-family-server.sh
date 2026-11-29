@@ -65,7 +65,7 @@ curl -fsSL https://raw.githubusercontent.com/gdatcu/qualiadept-stream/main/oracl
   | sudo tee /etc/systemd/system/rclone-afostodata.service >/dev/null
 
 echo "==> 4. Installing A Fost Odata indexer & systemd timer"
-sudo mkdir -p /mnt/gdrive /mnt/afostodata /opt/streaming/afostodata/by-id
+sudo mkdir -p /mnt/gdrive /mnt/afostodata /mnt/media-enc /mnt/vault /opt/streaming/afostodata/by-id
 sudo chown -R ubuntu:ubuntu /opt/streaming/afostodata || true
 curl -fsSL https://raw.githubusercontent.com/gdatcu/qualiadept-stream/main/oracle-vm/sync-afostodata-index.sh \
   | sudo tee /usr/local/bin/sync-afostodata-index.sh >/dev/null
