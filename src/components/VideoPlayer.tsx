@@ -67,6 +67,7 @@ import {
   getNextLowerQuality,
   getRecommendedQuality,
   isAndroidWebViewPlatform,
+  isCellularConnection,
   qualityRank,
   recordMeasuredThroughput,
   recordStableCeiling,
@@ -153,6 +154,13 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   onToggleFavorite,
 }) => {
   const { lang, t } = useI18n();
+  const langRef = useRef(lang);
+  langRef.current = lang;
+  const sessionRef = useRef(session);
+  sessionRef.current = session;
+  const itemRef = useRef(item);
+  itemRef.current = item;
+  const sessionKey = `${session.serverUrl}|${session.userId}|${session.accessToken}|${session.isDemo ? '1' : '0'}`;
   const aspectRatioOptions: Array<{ id: AspectRatioMode; label: string; description: string }> = [
     { id: 'auto', label: t.aspectAuto, description: t.aspectAutoDesc },
     { id: 'cover', label: t.aspectCover, description: t.aspectCoverDesc },
@@ -202,7 +210,6 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   const [offlineQualityLabel, setOfflineQualityLabel] = useState<string | null>(null);
   const [forceHls, setForceHls] = useState(false);
   const [disableHevcFmp4, setDisableHevcFmp4] = useState(false);
-  const [useNativeHls, setUseNativeHls] = useState(false);
   const [decodedSize, setDecodedSize] = useState<{ width: number; height: number } | null>(null);
   const [streamStatus, setStreamStatus] = useState<string | null>(null);
   const [adaptiveNotice, setAdaptiveNotice] = useState<string | null>(null);
@@ -440,28 +447,34 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       lastAdaptTsRef.current = now;
       stallTimestampsRef.current = [];
       const cur = videoRef.current?.currentTime || 0;
+      const resumeSec = itemRef.current.resumePositionSeconds;
       resumeOverrideRef.current =
         cur > 1
           ? cur
-          : !hasStartedPlayingRef.current && item.resumePositionSeconds && item.resumePositionSeconds > 5
-          ? item.resumePositionSeconds
+          : !hasStartedPlayingRef.current && resumeSec && resumeSec > 5
+          ? resumeSec
           : 0;
       if (playbackRef.current && !playbackRef.current.isHls) {
         setForceHls(true);
       }
-      recordStableCeiling(nextQ);
+      // Only persist a lower quality ceiling when real mid-playback bandwidth stalls occurred —
+      // NEVER poison sessionStorage ceiling on Wi-Fi because of a cold-start or server hiccup at 0:00!
+      if (hasStartedPlayingRef.current) {
+        recordStableCeiling(nextQ);
+      }
       setQuality(nextQ);
       const label = QUALITY_OPTIONS.find((q) => q.id === nextQ)?.label || nextQ;
-      flashAdaptiveNotice(`Lowered to ${label} · ${reason}`);
+      const isRo = langRef.current === 'ro';
+      flashAdaptiveNotice(isRo ? `Calitate ajustată la ${label} · ${reason}` : `Lowered to ${label} · ${reason}`);
       return true;
     },
-    [flashAdaptiveNotice, item.resumePositionSeconds]
+    [flashAdaptiveNotice]
   );
 
   // Records a mid-playback stall (ignoring manual seek transitions within 3s).
   // 2 stalls within 90 seconds (e.g. buffering every 20-45s) immediately lowers quality until stable!
   const recordStall = useCallback(
-    (reason = 'stabilizing playback') => {
+    (reason?: string) => {
       if (!hasStartedPlayingRef.current || castStateRef.current.isConnected) return;
       const now = Date.now();
       if (now - lastSeekTsRef.current < 3000) return;
@@ -474,27 +487,37 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       stallTimestampsRef.current = recent;
 
       if (recent.length >= 2) {
-        stepDownQuality(reason);
+        const defaultReason =
+          langRef.current === 'ro' ? 'stabilizare redare' : 'stabilizing playback';
+        stepDownQuality(reason || defaultReason);
       }
     },
     [stepDownQuality]
   );
 
   // Live network change adaptation across Wi-Fi / 5G / 4G / 3G
+  // Guards against spurious Android dual Wi-Fi + Mobile Data ('Adaptive Connectivity') events while on Wi-Fi.
   useEffect(() => {
     return subscribeNetworkChange(() => {
       setNetworkLabel(getNetworkLabel());
       if (manualQualityLockedRef.current || castStateRef.current.isConnected) return;
+      if (!isCellularConnection()) return;
       const recommended = getRecommendedQuality();
       if (qualityRank(recommended) < qualityRank(qualityRef.current)) {
-        stepDownQuality('adapted to network', recommended);
+        stepDownQuality(
+          langRef.current === 'ro' ? 'adaptat la rețeaua mobilă' : 'adapted to mobile network',
+          recommended
+        );
       }
     });
   }, [stepDownQuality]);
 
-  // Reset next-episode and track selection state when item changes
+  // Reset next-episode and track selection state ONLY when the played item ID actually changes
+  // (never when toggling Favorite Heart or refreshing profile metadata!)
   useEffect(() => {
     let active = true;
+    const currentSession = sessionRef.current;
+    const currentItem = itemRef.current;
     setNextEpisode(null);
     setNextCountdown(null);
     setNextDismissed(false);
@@ -505,12 +528,11 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     setLoadingSubtitles(false);
     setForceHls(false);
     setDisableHevcFmp4(false);
-    setUseNativeHls(false);
     setDecodedSize(null);
     setChapters([]);
     setShowChaptersMenu(false);
     setSubtitleOffsetSec(0);
-    setStreamStatus('Preparing stream...');
+    setStreamStatus(langRef.current === 'ro' ? 'Se pregătește redarea...' : 'Preparing stream...');
     resumeOverrideRef.current =
       typeof startOptions?.startAtSeconds === 'number'
         ? startOptions.startAtSeconds
@@ -526,21 +548,21 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       setQuality(getRecommendedQuality());
     }
 
-    fetchItemDetails(session, item.id).then((d) => {
+    fetchItemDetails(currentSession, currentItem.id).then((d) => {
       if (active && d?.chapters?.length) {
         setChapters(d.chapters);
       }
     });
 
-    if (item.type === 'Episode') {
-      fetchNextEpisode(session, item).then((ep) => {
+    if (currentItem.type === 'Episode') {
+      fetchNextEpisode(currentSession, currentItem).then((ep) => {
         if (active) setNextEpisode(ep);
       });
     }
     return () => {
       active = false;
     };
-  }, [session, item, startOptions]);
+  }, [sessionKey, item.id, startOptions]);
 
   // Apply pre-selected subtitle from DetailModal OR smart preferred/Romanian subtitle once tracks arrive
   useEffect(() => {
@@ -584,9 +606,10 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     selectedAudioIndex,
   ]);
 
-  // Automatically check & download missing Romanian subtitles (including series episodes) without interrupting playback
+  // Automatically check & download missing Romanian subtitles AFTER initial video buffering completes
+  // so OpenSubtitles hashing / downloading never competes with video segment #0 on Google Drive!
   useEffect(() => {
-    if (!playback || session.isDemo || offlineQualityLabel) return;
+    if (!playback || loading || session.isDemo || offlineQualityLabel) return;
     if (autoCheckedRoSubItemRef.current === item.id) return;
     if (startOptions?.subtitleIndex === null || subtitlePrefs.preferredLanguage === 'off') return;
     const wantsRo = lang === 'ro' || subtitlePrefs.preferredLanguage === 'ro';
@@ -610,7 +633,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     let active = true;
     setRoSubSearchStatus('searching');
 
-    autoEnsureRomanianSubtitle(session, item.id, {
+    autoEnsureRomanianSubtitle(sessionRef.current, item.id, {
       mediaSourceId: playback.mediaSourceId,
     }).then((res) => {
       if (!active) return;
@@ -633,7 +656,9 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     };
   }, [
     playback,
-    session,
+    loading,
+    sessionKey,
+    session.isDemo,
     item.id,
     offlineQualityLabel,
     startOptions?.subtitleIndex,
@@ -641,6 +666,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     lang,
     selectedAudioIndex,
     t.roSubtitleDownloadedToast,
+    flashAdaptiveNotice,
   ]);
 
   // Keep HTML5 video playbackRate synced with selected Playback Speed
@@ -658,9 +684,12 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     }
   }, [showQualityMenu]);
 
-  // Fetch stream URL (preferring local offline OPFS download when available!) whenever item, quality, audio, burn-in, or retry changes
+  // Fetch stream URL (preferring local offline OPFS download when available!) whenever itemId, quality, audio, burn-in, or retry changes
   useEffect(() => {
     let active = true;
+    const currentSession = sessionRef.current;
+    const currentItem = itemRef.current;
+    const isRo = langRef.current === 'ro';
     offlineRevokeRef.current?.();
     offlineRevokeRef.current = null;
     setOfflineQualityLabel(null);
@@ -669,8 +698,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     setLoading(true);
     setBuffering(false);
     setSlowBuffering(false);
-    setUseNativeHls(false);
-    setStreamStatus('Connecting to server...');
+    setStreamStatus(isRo ? 'Se conectează la server...' : 'Connecting to server...');
     setError(null);
     hasStartedPlayingRef.current = false;
     streamStartedAtRef.current = 0;
@@ -684,7 +712,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
         !forceHls;
 
       if (canUseOffline) {
-        const offline = await getOfflinePlaybackInfo(item.id);
+        const offline = await getOfflinePlaybackInfo(currentItem.id);
         if (!active) {
           offline?.revoke();
           return;
@@ -692,13 +720,15 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
         if (offline) {
           offlineRevokeRef.current = offline.revoke;
           setOfflineQualityLabel(offline.qualityLabel);
-          setStreamStatus('Opening offline download...');
+          setStreamStatus(
+            langRef.current === 'ro' ? 'Se deschide copia offline...' : 'Opening offline download...'
+          );
           setPlayback(offline.playback);
           return;
         }
       }
 
-      const info = await getPlaybackInfo(session, item, quality, {
+      const info = await getPlaybackInfo(currentSession, currentItem, quality, {
         audioStreamIndex: selectedAudioIndex,
         burnInSubtitleIndex: burnInSubIndex,
         forceHls,
@@ -706,14 +736,27 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
         bypassCache: retryNonce > 0,
       });
       if (active) {
-        setStreamStatus(info.isHls ? 'Loading playlist...' : 'Opening direct stream...');
+        const roNow = langRef.current === 'ro';
+        setStreamStatus(
+          info.isHls
+            ? roNow
+              ? 'Se încarcă lista de redare...'
+              : 'Loading playlist...'
+            : roNow
+            ? 'Se deschide redarea directă...'
+            : 'Opening direct stream...'
+        );
         setPlayback(info);
       }
     };
 
     tryLoad().catch((err) => {
       if (active) {
-        setError(err instanceof Error ? err.message : 'Failed to start playback');
+        const fallbackErr =
+          langRef.current === 'ro'
+            ? 'Nu s-a putut porni redarea. Apasă Reîncearcă.'
+            : 'Failed to start playback';
+        setError(err instanceof Error ? err.message : fallbackErr);
         setLoading(false);
       }
     });
@@ -723,12 +766,30 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       offlineRevokeRef.current?.();
       offlineRevokeRef.current = null;
     };
-  }, [session, item, quality, selectedAudioIndex, burnInSubIndex, forceHls, disableHevcFmp4, retryNonce]);
+  }, [
+    sessionKey,
+    item.id,
+    quality,
+    selectedAudioIndex,
+    burnInSubIndex,
+    forceHls,
+    disableHevcFmp4,
+    retryNonce,
+  ]);
 
-  // Attach HLS.js (with Android WebView inline demuxer + automatic Native HLS fallback) or native video source
+  const stepDownQualityRef = useRef(stepDownQuality);
+  stepDownQualityRef.current = stepDownQuality;
+  const recordStallRef = useRef(recordStall);
+  recordStallRef.current = recordStall;
+  const flashAdaptiveNoticeRef = useRef(flashAdaptiveNotice);
+  flashAdaptiveNoticeRef.current = flashAdaptiveNotice;
+
+  // Attach HLS.js (with Android WebView inline demuxer) or native video source (Direct Play / iOS Safari HLS)
   useEffect(() => {
     if (!playback || !videoRef.current) return;
     const video = videoRef.current;
+    const currentSession = sessionRef.current;
+    const currentItem = itemRef.current;
     let hls: Hls | null = null;
     let manifestParsed = false;
     let startReported = false;
@@ -739,17 +800,15 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     let cleanupNative: (() => void) | null = null;
 
     const isOfflineFile = playback.mediaSourceId.startsWith('offline-');
-    const canNativeHls = Boolean(
-      video.canPlayType('application/vnd.apple.mpegurl') ||
-        video.canPlayType('application/x-mpegURL')
-    );
-    const shouldUseHlsJs = playback.isHls && Hls.isSupported() && !useNativeHls;
+    // Always use hls.js whenever MediaSource Extensions are supported (Android Chrome, Android APK WebView,
+    // Desktop, Samsung Smart TV). Native <video src="*.m3u8"> is used ONLY when MSE is absent (iPhone iOS Safari).
+    const shouldUseHlsJs = playback.isHls && Hls.isSupported();
 
     const initialSeekTarget =
       resumeOverrideRef.current !== null
         ? resumeOverrideRef.current
-        : item.resumePositionSeconds && item.resumePositionSeconds > 5
-        ? item.resumePositionSeconds
+        : currentItem.resumePositionSeconds && currentItem.resumePositionSeconds > 5
+        ? currentItem.resumePositionSeconds
         : 0;
     resumeOverrideRef.current = null;
 
@@ -757,8 +816,8 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       if (startReported || isOfflineFile) return;
       startReported = true;
       reportPlaybackProgress(
-        session,
-        item.id,
+        currentSession,
+        currentItem.id,
         playback.mediaSourceId,
         playback.playSessionId,
         initialSeekTarget || video.currentTime,
@@ -809,17 +868,22 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
         maxStarvationDelay: 4,
         nudgeOffset: 0.25,
         nudgeMaxRetry: 12,
-        fragLoadingTimeOut: 25_000,
-        manifestLoadingTimeOut: 15_000,
-        levelLoadingTimeOut: 15_000,
-        fragLoadingMaxRetry: 4,
-        manifestLoadingMaxRetry: 2,
-        levelLoadingMaxRetry: 2,
+        fragLoadingTimeOut: 30_000,
+        manifestLoadingTimeOut: 20_000,
+        levelLoadingTimeOut: 20_000,
+        fragLoadingMaxRetry: 6,
+        manifestLoadingMaxRetry: 4,
+        levelLoadingMaxRetry: 4,
+        fragLoadingRetryDelay: 1200,
+        manifestLoadingRetryDelay: 1200,
+        levelLoadingRetryDelay: 1200,
       });
       hlsRef.current = hls;
 
       hls.on(Hls.Events.MEDIA_ATTACHED, () => {
-        setStreamStatus('Loading playlist...');
+        setStreamStatus(
+          langRef.current === 'ro' ? 'Se încarcă lista de redare...' : 'Loading playlist...'
+        );
         hls?.loadSource(playback.streamUrl);
       });
 
@@ -827,16 +891,25 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
         manifestParsed = true;
         // Keep loading=true until FRAG_BUFFERED / onCanPlay fires so startup watchdog stays active
         // and we never flash fake "Buffering..." at 0:00 before segment 0 arrives.
-        setStreamStatus('Buffering first video segment...');
+        setStreamStatus(
+          langRef.current === 'ro'
+            ? 'Se pregătește primul segment video...'
+            : 'Buffering first video segment...'
+        );
         triggerPlay();
       });
 
       hls.on(Hls.Events.FRAG_LOADING, (_ev, data) => {
         if (!hasStartedPlayingRef.current) {
           const sn = data.frag?.sn;
+          const isRo = langRef.current === 'ro';
           setStreamStatus(
             typeof sn === 'number'
-              ? `Downloading segment #${sn}...`
+              ? isRo
+                ? `Se descarcă segmentul #${sn}...`
+                : `Downloading segment #${sn}...`
+              : isRo
+              ? 'Se descarcă primul segment video...'
               : 'Downloading first video segment...'
           );
         }
@@ -844,7 +917,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
 
       hls.on(Hls.Events.FRAG_LOADED, (_ev, data) => {
         if (!hasStartedPlayingRef.current) {
-          setStreamStatus('Decoding video...');
+          setStreamStatus(langRef.current === 'ro' ? 'Se decodează imaginea...' : 'Decoding video...');
         }
         const stats = data.frag?.stats;
         if (!stats) return;
@@ -878,12 +951,13 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
 
       hls.on(Hls.Events.ERROR, (_ev, data) => {
         const httpCode = data.response?.code;
+        const isRo = langRef.current === 'ro';
 
         if (!data.fatal) {
           if (data.details === Hls.ErrorDetails.BUFFER_STALLED_ERROR) {
             if (hasStartedPlayingRef.current) {
               setBuffering(true);
-              recordStall('stabilizing playback');
+              recordStallRef.current();
             }
             return;
           }
@@ -896,16 +970,17 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
             data.details === Hls.ErrorDetails.FRAG_PARSING_ERROR
           ) {
             if (playback.streamUrl.includes('SegmentContainer=mp4') && !hasStartedPlayingRef.current) {
-              setStreamStatus('Switching to compatible H.264 stream...');
+              setStreamStatus(
+                isRo ? 'Se trece la flux H.264 compatibil...' : 'Switching to compatible H.264 stream...'
+              );
               setDisableHevcFmp4(true);
               return;
             }
-            if (canNativeHls && !hasStartedPlayingRef.current) {
-              setStreamStatus('Switching to native hardware player...');
-              setUseNativeHls(true);
-              return;
-            }
-            setStreamStatus(`Recovering decoder (${data.details})...`);
+            setStreamStatus(
+              isRo
+                ? `Se recuperează decodorul (${data.details})...`
+                : `Recovering decoder (${data.details})...`
+            );
             return;
           }
 
@@ -914,12 +989,12 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
             data.details === Hls.ErrorDetails.FRAG_LOAD_TIMEOUT
           ) {
             initialFragFailures += 1;
-            const detail = httpCode ? `HTTP ${httpCode}` : 'timeout';
-            setStreamStatus(`Segment retry #${initialFragFailures} (${detail})...`);
-            if (!hasStartedPlayingRef.current && initialFragFailures >= 2 && canNativeHls) {
-              setStreamStatus('Switching to native hardware player...');
-              setUseNativeHls(true);
-            }
+            const detail = httpCode ? `HTTP ${httpCode}` : isRo ? 'timp expirat' : 'timeout';
+            setStreamStatus(
+              isRo
+                ? `Reîncercare segment #${initialFragFailures} (${detail})...`
+                : `Segment retry #${initialFragFailures} (${detail})...`
+            );
           }
           return;
         }
@@ -933,10 +1008,12 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
 
         // Auto-recover from transient 5G / transcoding stalls before showing an error screen.
         // Crucial: MANIFEST_* failures MUST call loadSource() — startLoad() silently stops hls.js!
-        if (data.type === Hls.ErrorTypes.NETWORK_ERROR && !isClientHttpError && networkRetries < 3) {
+        if (data.type === Hls.ErrorTypes.NETWORK_ERROR && !isClientHttpError && networkRetries < 4) {
           networkRetries += 1;
           setStreamStatus(
-            `Reconnecting (${data.details}${httpCode ? ` · HTTP ${httpCode}` : ''})...`
+            isRo
+              ? `Reconectare (${networkRetries}/4${httpCode ? ` · HTTP ${httpCode}` : ''})...`
+              : `Reconnecting (${networkRetries}/4${httpCode ? ` · HTTP ${httpCode}` : ''})...`
           );
           if (hasStartedPlayingRef.current) setBuffering(true);
           const isManifestErr =
@@ -951,33 +1028,47 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
             } else {
               hls.startLoad(video.currentTime || initialSeekTarget || -1);
             }
-          }, 1000 * networkRetries);
+          }, 1200 * networkRetries);
           return;
         }
 
         if (data.type === Hls.ErrorTypes.MEDIA_ERROR && playback.streamUrl.includes('SegmentContainer=mp4')) {
-          setStreamStatus('Switching to compatible H.264 stream...');
+          setStreamStatus(
+            isRo ? 'Se trece la flux H.264 compatibil...' : 'Switching to compatible H.264 stream...'
+          );
           setDisableHevcFmp4(true);
           return;
         }
 
         if (data.type === Hls.ErrorTypes.MEDIA_ERROR && mediaRetries < 2) {
           mediaRetries += 1;
-          setStreamStatus('Recovering media buffer...');
+          setStreamStatus(
+            isRo ? 'Se recuperează memoria video...' : 'Recovering media buffer...'
+          );
           if (hasStartedPlayingRef.current) setBuffering(true);
           hls?.recoverMediaError();
           return;
         }
 
-        // Last-resort automatic fallback to native hardware HLS before showing error screen
-        if (canNativeHls && !useNativeHls) {
-          setStreamStatus('Switching to native hardware player...');
-          setUseNativeHls(true);
+        // If a server restart invalidated PlaySessionId (404/502/503 on HLS playlist/segment),
+        // automatically request a brand-new PlaySessionId up to 2 times before showing an error!
+        if (autoReconnectCountRef.current < 2 && navigator.onLine !== false) {
+          autoReconnectCountRef.current += 1;
+          const cur = video.currentTime || 0;
+          resumeOverrideRef.current = cur > 1 ? cur : initialSeekTarget;
+          setStreamStatus(
+            isRo
+              ? `Se reînnoiește sesiunea video (${autoReconnectCountRef.current}/2)...`
+              : `Refreshing stream session (${autoReconnectCountRef.current}/2)...`
+          );
+          setRetryNonce((n) => n + 1);
           return;
         }
 
         setError(
-          `Stream interrupted (${data.details}${httpCode ? ` · HTTP ${httpCode}` : ''}). Tap Retry or try another quality.`
+          isRo
+            ? `Fluxul a fost întrerupt (${data.details}${httpCode ? ` · HTTP ${httpCode}` : ''}). Apasă Reîncearcă sau alege o altă calitate.`
+            : `Stream interrupted (${data.details}${httpCode ? ` · HTTP ${httpCode}` : ''}). Tap Retry or try another quality.`
         );
         setLoading(false);
         setBuffering(false);
@@ -988,9 +1079,6 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       hls.attachMedia(video);
     } else {
       hlsRef.current = null;
-      if (playback.isHls && useNativeHls) {
-        setStreamStatus('Loading via native Android player...');
-      }
 
       const onMetadata = () => {
         if (initialSeekTarget > 0) {
@@ -1000,7 +1088,16 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
             // Some native HLS streams seek after canplay
           }
         }
-        setStreamStatus(isOfflineFile ? 'Starting offline video...' : 'Buffering first frame...');
+        const isRo = langRef.current === 'ro';
+        setStreamStatus(
+          isOfflineFile
+            ? isRo
+              ? 'Se pornește videoclipul offline...'
+              : 'Starting offline video...'
+            : isRo
+            ? 'Se încarcă primul cadru...'
+            : 'Buffering first frame...'
+        );
         triggerPlay();
       };
 
@@ -1019,16 +1116,30 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       };
 
       const onNativeError = () => {
+        const isRo = langRef.current === 'ro';
         if (!isOfflineFile && !playback.isHls) {
           // Direct Play failed to decode — immediately switch to adaptive HLS
           setForceHls(true);
-          flashAdaptiveNotice('Direct Play unsupported · switching to adaptive stream');
+          flashAdaptiveNoticeRef.current(
+            isRo
+              ? 'Redarea directă nu este suportată · se trece la flux adaptiv'
+              : 'Direct Play unsupported · switching to adaptive stream'
+          );
           return;
         }
-        if (!isOfflineFile && stepDownQuality('switching to adaptive stream')) return;
+        if (
+          !isOfflineFile &&
+          stepDownQualityRef.current(isRo ? 'trecere la flux adaptiv' : 'switching to adaptive stream')
+        ) {
+          return;
+        }
         setError(
           isOfflineFile
-            ? 'Could not decode this offline download in the browser. Delete and re-download in Mobile HD (MP4).'
+            ? isRo
+              ? 'Nu s-a putut decoda această copie offline în browser. Șterge și redescarcă în format Mobile HD (MP4).'
+              : 'Could not decode this offline download in the browser. Delete and re-download in Mobile HD (MP4).'
+            : isRo
+            ? 'Nu s-a putut încărca acest flux video. Apasă Reîncearcă sau alege o altă calitate.'
             : 'Could not load this stream. Tap Retry or try another quality.'
         );
         setLoading(false);
@@ -1056,8 +1167,8 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       if (stopReported || !playback || isOfflineFile) return;
       stopReported = true;
       reportPlaybackProgress(
-        session,
-        item.id,
+        currentSession,
+        currentItem.id,
         playback.mediaSourceId,
         playback.playSessionId,
         video.currentTime || 0,
@@ -1075,7 +1186,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       if (hls) hls.destroy();
       if (cleanupNative) cleanupNative();
     };
-  }, [playback, useNativeHls, session, item, stepDownQuality, recordStall, flashAdaptiveNotice]);
+  }, [playback, sessionKey, item.id]);
 
   // Continuous 1-second Stability-First Monitor (works on Wi-Fi, 5G, 4G, 3G):
   // Lowers quality automatically until playback runs with zero periodic buffering.
@@ -1113,6 +1224,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       }
 
       const isCurrentlyStalled = video.readyState < 3 || ahead < 0.25;
+      const isRo = langRef.current === 'ro';
       if (isCurrentlyStalled) {
         continuousStallSec += 1;
         lowBufferStreakSec = 0;
@@ -1120,12 +1232,12 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
 
         // Trigger A: single continuous stall >= 4s -> step down immediately
         if (continuousStallSec >= 4) {
-          stepDownQuality('eliminating buffering');
+          stepDownQuality(isRo ? 'eliminare buffering' : 'eliminating buffering');
           return;
         }
         // Trigger B: >= 5 seconds total spent buffering within any 90s window -> step down
         if (bufferingTicks90s.length >= 5) {
-          stepDownQuality('prioritizing stability');
+          stepDownQuality(isRo ? 'prioritizare stabilitate' : 'prioritizing stability');
           return;
         }
       } else {
@@ -1139,7 +1251,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
           lowBufferStreakSec += 1;
           if (lowBufferStreakSec >= 4) {
             lowBufferStreakSec = 0;
-            stepDownQuality('low buffer cushion');
+            stepDownQuality(isRo ? 'rezervă buffer scăzută' : 'low buffer cushion');
           }
         } else {
           lowBufferStreakSec = 0;
@@ -1151,10 +1263,10 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   }, [playback, loading, error, stepDownQuality]);
 
   // Loading & stall recovery watchdog:
-  // - If Direct Play stalls at 0:00 for 7s, automatically fall back to adaptive HLS
-  // - If HLS.js stalls at 0:00 for 12s on Android WebView, automatically switch to Native Android HLS (or step down quality)
+  // - If Direct Play stalls at 0:00 for 8s, automatically fall back to adaptive HLS
   // - If buffering lasts > 3.5s mid-playback, automatically lower quality first before user waits
-  // - Hard timeout after 35s of initial loading so the player can never spin forever
+  // - If cold Google Drive HLS startup takes > 16s on cellular/slow link, step down quality cleanly
+  // - Hard timeout after 50s of initial loading so the player can never spin forever
   useEffect(() => {
     if ((!loading && !buffering) || error) {
       setSlowBuffering(false);
@@ -1167,6 +1279,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
         const hls = hlsRef.current;
         const currentPlayback = playbackRef.current;
         const isOffline = Boolean(currentPlayback?.mediaSourceId.startsWith('offline-'));
+        const isRo = langRef.current === 'ro';
 
         // Startup stall on Direct Play (e.g. unsupported HEVC/audio in Android WebView) -> force HLS immediately
         if (
@@ -1176,12 +1289,14 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
           !currentPlayback.isHls &&
           !isOffline
         ) {
-          resumeOverrideRef.current =
-            item.resumePositionSeconds && item.resumePositionSeconds > 5
-              ? item.resumePositionSeconds
-              : 0;
+          const resumeSec = itemRef.current.resumePositionSeconds;
+          resumeOverrideRef.current = resumeSec && resumeSec > 5 ? resumeSec : 0;
           setForceHls(true);
-          flashAdaptiveNotice('Direct Play stalled · switching to adaptive stream');
+          flashAdaptiveNotice(
+            isRo
+              ? 'Redarea directă a întârziat · se trece la flux adaptiv'
+              : 'Direct Play stalled · switching to adaptive stream'
+          );
           return;
         }
 
@@ -1192,7 +1307,11 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
           hasStartedPlayingRef.current &&
           Date.now() - lastSeekTsRef.current >= 3000
         ) {
-          if (stepDownQuality('auto-adjusted for stability')) {
+          if (
+            stepDownQuality(
+              isRo ? 'ajustare automată pt. stabilitate' : 'auto-adjusted for stability'
+            )
+          ) {
             return;
           }
         }
@@ -1204,40 +1323,27 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
           video.play().catch(() => {});
         }
       },
-      loading ? (isTv || quality === 'auto' ? 12_000 : 7000) : 3500
+      loading ? (playback && !playback.isHls ? 8_000 : 10_000) : 3500
     );
 
-    // Secondary startup recovery at 12s: if HLS.js still has 0 buffered seconds, try Android Native HLS or lower quality
+    // Secondary startup recovery at 16s: if cellular HLS still has 0 buffered seconds, try lower quality
     const startupFallbackTimer =
-      loading && playback && !playback.mediaSourceId.startsWith('offline-')
+      loading && playback && !playback.mediaSourceId.startsWith('offline-') && isCellularConnection()
         ? window.setTimeout(() => {
             const video = videoRef.current;
             if (!video || hasStartedPlayingRef.current) return;
             const buffered = getBufferAheadSeconds(video);
             if (buffered >= 1) return;
-
-            const canNative = Boolean(
-              video.canPlayType('application/vnd.apple.mpegurl') ||
-                video.canPlayType('application/x-mpegURL')
-            );
-            if (playback.isHls && !useNativeHls && canNative) {
-              resumeOverrideRef.current =
-                item.resumePositionSeconds && item.resumePositionSeconds > 5
-                  ? item.resumePositionSeconds
-                  : 0;
-              setStreamStatus('Switching to native Android player...');
-              setUseNativeHls(true);
-              flashAdaptiveNotice('Switched to native Android video engine');
-              return;
-            }
             if (!manualQualityLockedRef.current) {
-              stepDownQuality('faster mobile startup');
+              stepDownQuality(
+                langRef.current === 'ro' ? 'pornire mai rapidă pe mobil' : 'faster mobile startup'
+              );
             }
-          }, 12_000)
+          }, 16_000)
         : null;
 
     // Automatic stuck-segment recovery (e.g. wedged FFmpeg or transient Wi-Fi/Google Drive hiccup):
-    // After 18s stuck in loading/buffering with < 0.5s forward buffer, automatically issue a fresh PlaySessionId!
+    // After 22s stuck in loading/buffering with < 0.5s forward buffer, automatically issue a fresh PlaySessionId!
     const autoReconnectTimer =
       (loading || buffering) &&
       !userPausedRef.current &&
@@ -1253,30 +1359,36 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
             autoReconnectCountRef.current += 1;
             const attempt = autoReconnectCountRef.current;
             const cur = video?.currentTime || 0;
+            const resumeSec = itemRef.current.resumePositionSeconds;
             resumeOverrideRef.current =
-              cur > 1
-                ? cur
-                : item.resumePositionSeconds && item.resumePositionSeconds > 5
-                ? item.resumePositionSeconds
-                : 0;
-            setUseNativeHls(false);
+              cur > 1 ? cur : resumeSec && resumeSec > 5 ? resumeSec : 0;
             setError(null);
-            setStreamStatus(`Auto-reconnecting (${attempt}/3)...`);
-            flashAdaptiveNotice(`Connection stalled · auto-reconnecting (${attempt}/3)`);
+            const isRo = langRef.current === 'ro';
+            setStreamStatus(
+              isRo ? `Reconectare automată (${attempt}/3)...` : `Auto-reconnecting (${attempt}/3)...`
+            );
+            flashAdaptiveNotice(
+              isRo
+                ? `Conexiune lentă · reconectare automată (${attempt}/3)`
+                : `Connection stalled · auto-reconnecting (${attempt}/3)`
+            );
             setRetryNonce((n) => n + 1);
-          }, 18_000)
+          }, 22_000)
         : null;
 
     const hardLoadTimeout = loading
       ? window.setTimeout(() => {
+          const isRo = langRef.current === 'ro';
           setError(
-            `Stream is taking too long to start (${streamStatusRef.current || 'waiting for first video chunk'}). Tap Retry or switch quality.`
+            isRo
+              ? `Pornirea fluxului durează prea mult (${streamStatusRef.current || 'se așteaptă primul segment video'}). Apasă Reîncearcă sau schimbă calitatea.`
+              : `Stream is taking too long to start (${streamStatusRef.current || 'waiting for first video chunk'}). Tap Retry or switch quality.`
           );
           setLoading(false);
           setBuffering(false);
           setSlowBuffering(false);
           setShowControls(true);
-        }, 45_000)
+        }, 50_000)
       : null;
 
     return () => {
@@ -1290,8 +1402,6 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     loading,
     error,
     playback,
-    useNativeHls,
-    item,
     stepDownQuality,
     flashAdaptiveNotice,
   ]);
@@ -1301,15 +1411,13 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     const triggerReconnect = (notice: string) => {
       if (playbackRef.current?.mediaSourceId.startsWith('offline-')) return;
       const cur = videoRef.current?.currentTime || 0;
+      const resumeSec = itemRef.current.resumePositionSeconds;
       resumeOverrideRef.current =
-        cur > 1
-          ? cur
-          : item.resumePositionSeconds && item.resumePositionSeconds > 5
-          ? item.resumePositionSeconds
-          : 0;
-      setUseNativeHls(false);
+        cur > 1 ? cur : resumeSec && resumeSec > 5 ? resumeSec : 0;
       setError(null);
-      setStreamStatus('Reconnecting stream...');
+      setStreamStatus(
+        langRef.current === 'ro' ? 'Se reconectează fluxul...' : 'Reconnecting stream...'
+      );
       flashAdaptiveNotice(notice);
       setRetryNonce((n) => n + 1);
     };
@@ -1317,7 +1425,11 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     const onOnline = () => {
       if (error || loading || buffering) {
         autoReconnectCountRef.current = 0;
-        triggerReconnect('Connection restored · resuming playback');
+        triggerReconnect(
+          langRef.current === 'ro'
+            ? 'Conexiune restabilită · se reia redarea'
+            : 'Connection restored · resuming playback'
+        );
       }
     };
 
@@ -1328,7 +1440,12 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       error && navigator.onLine !== false && autoReconnectCountRef.current < 3
         ? window.setTimeout(() => {
             autoReconnectCountRef.current += 1;
-            triggerReconnect(`Reconnecting automatically (${autoReconnectCountRef.current}/3)...`);
+            const n = autoReconnectCountRef.current;
+            triggerReconnect(
+              langRef.current === 'ro'
+                ? `Reconectare automată (${n}/3)...`
+                : `Reconnecting automatically (${n}/3)...`
+            );
           }, 6000)
         : null;
 
@@ -1336,7 +1453,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       window.removeEventListener('online', onOnline);
       if (errorAutoRetryTimer) window.clearTimeout(errorAutoRetryTimer);
     };
-  }, [error, loading, buffering, item.resumePositionSeconds, flashAdaptiveNotice]);
+  }, [error, loading, buffering, flashAdaptiveNotice]);
 
   // Sync progress with Jellyfin every 10s (uses TV's live progress while casting so paused local video never conflicts)
   useEffect(() => {
@@ -1735,7 +1852,6 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     setAutoStability(false);
     setForceHls(false);
     setDisableHevcFmp4(false);
-    setUseNativeHls(false);
     if (nextQuality === quality) {
       setShowQualityMenu(false);
       return;
@@ -1756,7 +1872,6 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     setAutoStability(true);
     setForceHls(false);
     setDisableHevcFmp4(false);
-    setUseNativeHls(false);
     clearStableCeiling();
     setShowQualityMenu(false);
     bumpControls();
@@ -1766,13 +1881,16 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       resumeOverrideRef.current = getResumePositionForReload();
       setQuality(recommended);
     }
-    flashAdaptiveNotice('Auto Stability enabled · prioritizing smooth playback');
+    flashAdaptiveNotice(
+      lang === 'ro'
+        ? 'Auto (Stabilitate) activat · redare fluidă prioritizată'
+        : 'Auto Stability enabled · prioritizing smooth playback'
+    );
   };
 
   const handleRetryStream = () => {
     autoReconnectCountRef.current = 0;
     resumeOverrideRef.current = getResumePositionForReload();
-    setUseNativeHls(false);
     setError(null);
     setRetryNonce((n) => n + 1);
     bumpControls();
@@ -1820,6 +1938,9 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
 
   // Fetch & parse WebVTT / SRT subtitle cues directly in JS for reliable custom overlay rendering
   // across Mobile Chrome, Android APK, Desktop, and Samsung Tizen TV (cached in memory per track).
+  // Importantly: standalone external .srt/.vtt tracks load immediately (~50ms), while embedded MKV
+  // subtitle tracks wait until the first video frame has buffered (!loading) so FFmpeg subtitle
+  // demuxing NEVER competes with video segment #0 on Google Drive rclone!
   useEffect(() => {
     if (activeTextSubIndex === null || !playback) {
       setSubtitleCues([]);
@@ -1836,16 +1957,20 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       return;
     }
 
+    if (!selectedSub.isExternal && loading) {
+      return;
+    }
+
     const controller = new AbortController();
     let gotFirstCue = false;
     setLoadingSubtitles(true);
-    setSubtitleCues([]);
 
     const localizedLabel = localizeTrackLabel(selectedSub.label, selectedSub.language, lang);
+    const currentSession = sessionRef.current;
 
     const authHeader =
-      !session.isDemo && session.accessToken
-        ? `MediaBrowser Client="Qualiadept Stream", Device="Web", DeviceId="qualiadept-web", Version="1.0.0", Token="${session.accessToken}"`
+      !currentSession.isDemo && currentSession.accessToken
+        ? `MediaBrowser Client="Qualiadept Stream", Device="Web", DeviceId="qualiadept-web", Version="1.0.0", Token="${currentSession.accessToken}"`
         : undefined;
 
     fetchSubtitleCues(selectedSub.url, authHeader, controller.signal, (partialCues) => {
@@ -1885,7 +2010,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     return () => {
       controller.abort();
     };
-  }, [activeTextSubIndex, playback, session, flashAdaptiveNotice, lang]);
+  }, [activeTextSubIndex, playback, loading, sessionKey, flashAdaptiveNotice, lang]);
 
   const effectiveAudioIndex = selectedAudioIndex ?? playback?.defaultAudioIndex ?? null;
 
@@ -2060,10 +2185,21 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   const hasAudioOrSubs = Boolean(
     playback && (playback.audioTracks.length > 0 || showSubtitlesColumn)
   );
+  const sourceResBadge = formatResolutionBadge(playback?.sourceWidth, playback?.sourceHeight);
+  const selectedPresetObj = QUALITY_OPTIONS.find((q) => q.id === quality);
+  const presetExceedsSource = Boolean(
+    quality !== 'auto' &&
+      playback?.sourceWidth &&
+      selectedPresetObj?.maxWidth &&
+      selectedPresetObj.maxWidth > playback.sourceWidth * 1.08 &&
+      sourceResBadge
+  );
   const activeQualityLabel =
     quality === 'auto'
       ? t.originalQuality
-      : QUALITY_OPTIONS.find((q) => q.id === quality)?.label || t.originalQuality;
+      : presetExceedsSource && sourceResBadge
+      ? sourceResBadge
+      : selectedPresetObj?.label || t.originalQuality;
 
   // Live verified resolution & play method from actual decoded <video> frames + Jellyfin MediaSource
   const syncDecodedVideoSize = () => {
@@ -2076,7 +2212,6 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     );
   };
 
-  const sourceResBadge = formatResolutionBadge(playback?.sourceWidth, playback?.sourceHeight);
   const verifiedResBadge = formatResolutionBadge(
     decodedSize?.width || (quality === 'auto' ? playback?.sourceWidth : undefined),
     decodedSize?.height || (quality === 'auto' ? playback?.sourceHeight : undefined)
@@ -2346,7 +2481,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                   ? `${t.directPlay} (${t.originalQuality})`
                   : playback?.playMethod === 'DirectStream'
                   ? `${t.directRemux} (${t.losslessVideoRemux})`
-                  : useNativeHls
+                  : !Hls.isSupported()
                   ? `Native HLS (${t.transcoded})`
                   : `HLS ${t.transcoded}`}
               </span>
@@ -2622,28 +2757,6 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                 <RefreshCw className="h-3.5 w-3.5" />
                 {t.reconnect}
               </button>
-              {playback?.isHls &&
-                !useNativeHls &&
-                Boolean(
-                  videoRef.current?.canPlayType('application/vnd.apple.mpegurl') ||
-                    videoRef.current?.canPlayType('application/x-mpegURL')
-                ) && (
-                  <button
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      resumeOverrideRef.current = getResumePositionForReload();
-                      setStreamStatus(
-                        lang === 'ro'
-                          ? 'Se trece la playerul nativ...'
-                          : 'Switching to native Android player...'
-                      );
-                      setUseNativeHls(true);
-                    }}
-                    className="rounded-xl border border-emerald-400/35 bg-emerald-500/20 px-3.5 py-2 text-xs font-bold text-emerald-100 shadow-lg backdrop-blur-md hover:bg-emerald-500/30"
-                  >
-                    {t.nativePlayer}
-                  </button>
-                )}
               {quality !== 'auto' && (
                 <button
                   onClick={(e) => {

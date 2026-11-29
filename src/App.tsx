@@ -1,4 +1,4 @@
-import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Check, Folder, Search, Star, X } from 'lucide-react';
 import { BrowseFilterBar, type SortOption } from './components/BrowseFilterBar';
 import { DetailModal } from './components/DetailModal';
@@ -54,15 +54,16 @@ import {
   translateLibraryName,
   useI18n,
 } from './i18n';
+import { lazyWithRetry } from './utils/chunkRecovery';
 import { exitTizenApp, initTvNavigation, isTizenTv } from './utils/tvNavigation';
 
-const DownloadsView = lazy(() =>
+const DownloadsView = lazyWithRetry(() =>
   import('./components/DownloadsView').then((m) => ({ default: m.DownloadsView }))
 );
-const FamilyAdminView = lazy(() =>
+const FamilyAdminView = lazyWithRetry(() =>
   import('./components/FamilyAdminView').then((m) => ({ default: m.FamilyAdminView }))
 );
-const VideoPlayer = lazy(() =>
+const VideoPlayer = lazyWithRetry(() =>
   import('./components/VideoPlayer').then((m) => ({ default: m.VideoPlayer }))
 );
 
@@ -197,6 +198,15 @@ const AppContent: React.FC<AppContentProps> = ({
     };
     syncCounts();
     return subscribeOfflineDownloads(syncCounts);
+  }, []);
+
+  // Preload VideoPlayer + hls.js chunk in the background shortly after mount so tapping Play
+  // opens instantaneously and stays immune to mid-session bundle rotations.
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      import('./components/VideoPlayer').catch(() => {});
+    }, 1200);
+    return () => window.clearTimeout(timer);
   }, []);
 
   // Automatically check GitHub Releases for a newer signed Android APK 2s after app startup

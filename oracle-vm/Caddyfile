@@ -1,28 +1,38 @@
 media.qualiadept.eu {
-    handle_path /afostodata/* {
-        @preflight method OPTIONS
-        header Access-Control-Allow-Origin *
-        header Access-Control-Allow-Methods "GET, HEAD, OPTIONS"
-        header Access-Control-Allow-Headers "Range, Content-Type, Accept"
-        header Access-Control-Expose-Headers "Content-Length, Content-Range, Accept-Ranges, Content-Type"
-        respond @preflight 204
+	handle_errors {
+		header Access-Control-Allow-Origin *
+		header Access-Control-Allow-Methods "GET, POST, PUT, DELETE, HEAD, OPTIONS"
+		header Access-Control-Allow-Headers *
+		respond "{err.status_code} {err.status_text}" {err.status_code}
+	}
 
-        @download query dl=1
-        header @download Content-Disposition "attachment"
+	handle_path /afostodata/* {
+		@preflight method OPTIONS
+		header Access-Control-Allow-Origin *
+		header Access-Control-Allow-Methods "GET, HEAD, OPTIONS"
+		header Access-Control-Allow-Headers "Range, Content-Type, Accept"
+		header Access-Control-Expose-Headers "Content-Length, Content-Range, Accept-Ranges, Content-Type"
+		respond @preflight 204
 
-        @m4b path *.m4b
-        header @m4b Content-Type "audio/mp4"
+		@download query dl=1
+		header @download Content-Disposition "attachment"
 
-        @manifest path /manifest.json
-        header @manifest Cache-Control "public, max-age=120"
+		@m4b path *.m4b
+		header @m4b Content-Type "audio/mp4"
 
-        @media path /by-id/*
-        header @media Cache-Control "public, max-age=86400"
-        header @media Accept-Ranges "bytes"
+		@manifest path /manifest.json
+		header @manifest Cache-Control "public, max-age=120"
 
-        root * /srv/afostodata
-        file_server
-    }
+		@media path /by-id/*
+		header @media Cache-Control "public, max-age=86400"
+		header @media Accept-Ranges "bytes"
 
-    reverse_proxy jellyfin:8096
+		root * /srv/afostodata
+		file_server
+	}
+
+	reverse_proxy jellyfin:8096 {
+		lb_try_duration 8s
+		lb_try_interval 500ms
+	}
 }

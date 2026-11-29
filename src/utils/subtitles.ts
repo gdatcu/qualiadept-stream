@@ -116,6 +116,9 @@ interface InFlightSubtitleEntry {
   promise: Promise<SubtitleCue[]>;
   latestCues: SubtitleCue[];
   listeners: Set<(cues: SubtitleCue[]) => void>;
+  abortController: AbortController;
+  activeConsumers: number;
+  isPrefetch: boolean;
 }
 
 const inFlightSubtitles = new Map<string, InFlightSubtitleEntry>();
@@ -135,6 +138,12 @@ async function streamSubtitleUrl(
   const controller = new AbortController();
   const IDLE_TIMEOUT_MS = 45_000;
   const MAX_TOTAL_TIMEOUT_MS = 180_000;
+
+  const onEntryAbort = () => controller.abort();
+  if (entry.abortController.signal.aborted) {
+    throw new DOMException('Aborted', 'AbortError');
+  }
+  entry.abortController.signal.addEventListener('abort', onEntryAbort, { once: true });
 
   let idleTimer = window.setTimeout(() => controller.abort(), IDLE_TIMEOUT_MS);
   const totalTimer = window.setTimeout(() => controller.abort(), MAX_TOTAL_TIMEOUT_MS);
@@ -220,6 +229,7 @@ async function streamSubtitleUrl(
     cues.sort((a, b) => a.start - b.start);
     return cues;
   } finally {
+    entry.abortController.signal.removeEventListener('abort', onEntryAbort);
     window.clearTimeout(idleTimer);
     window.clearTimeout(totalTimer);
   }
@@ -227,11 +237,15 @@ async function streamSubtitleUrl(
 
 function startSharedSubtitleFetch(
   primaryUrl: string,
-  authHeader?: string
+  authHeader?: string,
+  isPrefetch = false
 ): InFlightSubtitleEntry {
   const cacheKey = primaryUrl.split('?')[0];
   const existing = inFlightSubtitles.get(cacheKey);
-  if (existing) return existing;
+  if (existing) {
+    if (isPrefetch) existing.isPrefetch = true;
+    return existing;
+  }
 
   const candidateUrls: string[] = [primaryUrl];
   // Alternate 1: Jellyfin endpoint without the /0/ startPositionTicks segment
@@ -252,11 +266,17 @@ function startSharedSubtitleFetch(
     promise: Promise.resolve([]),
     latestCues: [],
     listeners: new Set(),
+    abortController: new AbortController(),
+    activeConsumers: 0,
+    isPrefetch,
   };
 
   entry.promise = (async () => {
     let lastError: Error | null = null;
     for (const url of candidateUrls) {
+      if (entry.abortController.signal.aborted) {
+        throw new DOMException('Aborted', 'AbortError');
+      }
       try {
         const cues = await streamSubtitleUrl(url, authHeader, entry);
         if (cues.length > 0) {
@@ -266,6 +286,9 @@ function startSharedSubtitleFetch(
         }
         lastError = new Error('Subtitle track returned no cues');
       } catch (err) {
+        if (entry.abortController.signal.aborted) {
+          throw err;
+        }
         lastError = err instanceof Error ? err : new Error(String(err));
       }
     }
@@ -279,13 +302,13 @@ function startSharedSubtitleFetch(
 }
 
 /**
- * Warms a subtitle track in the background (e.g. while user reads DetailModal or
+ * Warms a fast external subtitle track in the background (e.g. while user reads DetailModal or
  * nears the end of an episode) so playback starts with subtitles ready instantly.
  */
 export function prefetchSubtitleCues(primaryUrl: string, authHeader?: string): void {
   const cacheKey = primaryUrl.split('?')[0];
   if (subtitleCueCache.has(cacheKey) || inFlightSubtitles.has(cacheKey)) return;
-  const entry = startSharedSubtitleFetch(primaryUrl, authHeader);
+  const entry = startSharedSubtitleFetch(primaryUrl, authHeader, true);
   entry.promise.catch(() => {});
 }
 
@@ -306,7 +329,12 @@ export async function fetchSubtitleCues(
     return cached;
   }
 
-  const entry = startSharedSubtitleFetch(primaryUrl, authHeader);
+  if (signal?.aborted) {
+    throw new DOMException('Aborted', 'AbortError');
+  }
+
+  const entry = startSharedSubtitleFetch(primaryUrl, authHeader, false);
+  entry.activeConsumers += 1;
 
   if (onProgress) {
     entry.listeners.add(onProgress);
@@ -316,26 +344,29 @@ export async function fetchSubtitleCues(
     }
   }
 
-  const cleanup = () => {
+  let released = false;
+  const releaseConsumer = (abortedByCaller: boolean) => {
+    if (released) return;
+    released = true;
     if (onProgress) entry.listeners.delete(onProgress);
+    entry.activeConsumers = Math.max(0, entry.activeConsumers - 1);
+    if (abortedByCaller && entry.activeConsumers === 0 && !entry.isPrefetch) {
+      entry.abortController.abort();
+      inFlightSubtitles.delete(cacheKey);
+    }
   };
 
   if (!signal) {
     try {
       return await entry.promise;
     } finally {
-      cleanup();
+      releaseConsumer(false);
     }
-  }
-
-  if (signal.aborted) {
-    cleanup();
-    throw new DOMException('Aborted', 'AbortError');
   }
 
   return await new Promise<SubtitleCue[]>((resolve, reject) => {
     const onAbort = () => {
-      cleanup();
+      releaseConsumer(true);
       reject(new DOMException('Aborted', 'AbortError'));
     };
     signal.addEventListener('abort', onAbort, { once: true });
@@ -343,12 +374,12 @@ export async function fetchSubtitleCues(
     entry.promise.then(
       (cues) => {
         signal.removeEventListener('abort', onAbort);
-        cleanup();
+        releaseConsumer(false);
         if (!signal.aborted) resolve(cues);
       },
       (err) => {
         signal.removeEventListener('abort', onAbort);
-        cleanup();
+        releaseConsumer(false);
         if (!signal.aborted) reject(err);
       }
     );

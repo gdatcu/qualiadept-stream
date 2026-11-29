@@ -7,7 +7,12 @@ export default defineConfig({
     react(),
     VitePWA({
       registerType: 'autoUpdate',
-      includeAssets: ['favicon.ico', 'favicon-32x32.png', 'icon.svg', 'icon-192.png', 'icon-512.png', 'apple-touch-icon.png', '.htaccess'],
+      includeAssets: ['favicon.ico', 'favicon-32x32.png', 'icon.svg', 'icon-192.png', 'icon-512.png', 'apple-touch-icon.png'],
+      workbox: {
+        cleanupOutdatedCaches: true,
+        globIgnores: ['**/.htaccess'],
+        navigateFallbackDenylist: [/^\/assets\//],
+      },
       manifest: {
         name: 'Qualiadept Stream',
         short_name: 'Qualiadept',
