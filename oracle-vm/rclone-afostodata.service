@@ -6,12 +6,15 @@ Wants=network-online.target
 [Service]
 Type=notify
 User=ubuntu
-ExecStart=/usr/bin/rclone mount gdrive: /mnt/afostodata \
-  --drive-root-folder-id 1wyRbBtsdVaUTrVIKwQ2n1DbQGfr5Mskx \
+Environment="RCLONE_SOURCE=gdrive:"
+Environment="RCLONE_EXTRA_ARGS=--drive-root-folder-id 1wyRbBtsdVaUTrVIKwQ2n1DbQGfr5Mskx"
+EnvironmentFile=-/etc/default/afostodata
+ExecStart=/usr/bin/rclone mount $RCLONE_SOURCE /mnt/afostodata \
   --cache-dir /home/ubuntu/.cache/rclone-afostodata \
   --allow-other \
   --read-only \
   --vfs-cache-mode full \
+  $RCLONE_EXTRA_ARGS \
   --vfs-cache-max-size 40G \
   --vfs-cache-min-free-space 25G \
   --vfs-cache-max-age 168h \
