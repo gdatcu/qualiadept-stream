@@ -1,6 +1,7 @@
 import React from 'react';
 import { AlertTriangle, RefreshCw } from 'lucide-react';
 import { getAppLanguage } from '../i18n';
+import { isChunkLoadError, purgeStaleServiceWorkersAndReload } from '../utils/chunkRecovery';
 
 interface ErrorBoundaryState {
   hasError: boolean;
@@ -17,6 +18,15 @@ export class ErrorBoundary extends React.Component<
   }
 
   static getDerivedStateFromError(error: Error): ErrorBoundaryState {
+    const isRo = getAppLanguage() === 'ro';
+    if (isChunkLoadError(error)) {
+      return {
+        hasError: true,
+        message: isRo
+          ? 'Aplicația a fost actualizată. Apasă Reîncarcă aplicația pentru a deschide cea mai nouă versiune.'
+          : 'A new app update was deployed. Tap Reload App to open the latest version.',
+      };
+    }
     return {
       hasError: true,
       message: error?.message || 'An unexpected display error occurred.',
@@ -25,10 +35,13 @@ export class ErrorBoundary extends React.Component<
 
   componentDidCatch(error: Error): void {
     console.error('[QualiadeptStream ErrorBoundary]', error);
+    if (isChunkLoadError(error)) {
+      void purgeStaleServiceWorkersAndReload(false);
+    }
   }
 
   handleReload = () => {
-    window.location.reload();
+    void purgeStaleServiceWorkersAndReload(true);
   };
 
   render() {

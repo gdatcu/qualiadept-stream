@@ -47,15 +47,15 @@ export class SessionExpiredError extends Error {
 
 /**
  * Resilient fetch with an AbortController timeout (safe on all Android WebViews)
- * and automatic 1x retry on dropped mobile packets or transient 502/503/504 errors.
+ * and automatic 2x progressive retry on Wi-Fi/4G handoffs or transient 502/503/504 errors.
  */
 async function fetchWithRetry(
   url: string,
   init: RequestInit = {},
   options: { timeoutMs?: number; retries?: number } = {}
 ): Promise<Response> {
-  const timeoutMs = options.timeoutMs ?? 12_000;
-  const maxRetries = options.retries ?? 1;
+  const timeoutMs = options.timeoutMs ?? 14_000;
+  const maxRetries = options.retries ?? 2;
   const mergedHeaders: Record<string, string> = {
     'Accept-Language': getAcceptLanguageHeader(),
     ...((init.headers as Record<string, string> | undefined) || {}),
@@ -69,7 +69,7 @@ async function fetchWithRetry(
       const res = await fetch(url, { ...init, headers: mergedHeaders, signal: controller.signal });
       window.clearTimeout(timer);
       if (attempt < maxRetries && (res.status === 502 || res.status === 503 || res.status === 504)) {
-        await new Promise((r) => window.setTimeout(r, 700));
+        await new Promise((r) => window.setTimeout(r, 900 * (attempt + 1)));
         continue;
       }
       return res;
@@ -77,13 +77,26 @@ async function fetchWithRetry(
       window.clearTimeout(timer);
       lastError = err;
       if (attempt < maxRetries) {
-        await new Promise((r) => window.setTimeout(r, 700));
+        await new Promise((r) => window.setTimeout(r, 900 * (attempt + 1)));
         continue;
       }
     }
   }
+  const isRo = getAppLanguage() === 'ro';
   if (lastError instanceof DOMException && lastError.name === 'AbortError') {
-    throw new Error('Request timed out on this connection. Check signal and tap Retry.');
+    throw new Error(
+      isRo
+        ? 'Conexiunea a expirat pe această rețea. Verifică semnalul și apasă Reîncearcă.'
+        : 'Request timed out on this connection. Check signal and tap Retry.'
+    );
+  }
+  const rawMsg = lastError instanceof Error ? lastError.message : '';
+  if (!rawMsg || /failed to fetch|networkerror|load failed/i.test(rawMsg)) {
+    throw new Error(
+      isRo
+        ? 'Serverul media nu răspunde momentan sau se reîncarcă. Apasă Reîncearcă în câteva secunde.'
+        : 'Could not reach the media server right now. Tap Retry in a few seconds.'
+    );
   }
   throw lastError instanceof Error ? lastError : new Error('Network request failed');
 }
@@ -1316,14 +1329,34 @@ async function fetchPlaybackInfoUncached(
       },
       body: JSON.stringify(playbackBody),
     },
-    { timeoutMs: 15_000, retries: 1 }
+    { timeoutMs: 18_000, retries: 2 }
   );
 
   if (res.status === 401) throw new SessionExpiredError();
-  if (!res.ok) throw new Error(`Playback info failed (HTTP ${res.status})`);
+  if (!res.ok) {
+    const isRo = getAppLanguage() === 'ro';
+    if (res.status >= 500) {
+      throw new Error(
+        isRo
+          ? `Serverul media se reîncarcă momentan (HTTP ${res.status}). Apasă Reîncearcă în câteva secunde.`
+          : `Media server is temporarily restarting or busy (HTTP ${res.status}). Tap Retry in a few seconds.`
+      );
+    }
+    throw new Error(
+      isRo
+        ? `Informațiile de redare au eșuat (HTTP ${res.status}).`
+        : `Playback info failed (HTTP ${res.status}).`
+    );
+  }
   const data = await res.json();
   const source = data.MediaSources?.[0];
-  if (!source) throw new Error('No playable media source found.');
+  if (!source) {
+    throw new Error(
+      getAppLanguage() === 'ro'
+        ? 'Nu s-a găsit nicio sursă video redabilă pentru acest titlu.'
+        : 'No playable media source found.'
+    );
+  }
 
   const streams: RawMediaStream[] = source.MediaStreams || [];
   const videoStream = streams.find((s) => s.Type === 'Video');
@@ -1557,7 +1590,8 @@ export function prefetchPlaybackInfo(
           headers: { Range: 'bytes=0-131071' },
         }).catch(() => {});
       }
-      // Also pre-warm the preferred/Romanian text subtitle so extraction starts while user reads details
+      // Only pre-warm standalone external (.srt/.vtt) subtitles in background; never kick off
+      // full-file MKV FFmpeg subtitle demuxing on Google Drive before video playback starts!
       const activeAudio =
         info.audioTracks.find((a) => a.index === info.defaultAudioIndex) || info.audioTracks[0];
       const subPrefs = loadSubtitlePreferences();
@@ -1567,7 +1601,7 @@ export function prefetchPlaybackInfo(
         activeAudioLanguage: activeAudio?.language,
         activeAudioLabel: activeAudio?.label,
       });
-      if (preferredSub?.isText && preferredSub.url) {
+      if (preferredSub?.isText && preferredSub.isExternal && preferredSub.url) {
         prefetchSubtitleCues(preferredSub.url, buildAuthHeader(session.accessToken));
       }
       return info;
