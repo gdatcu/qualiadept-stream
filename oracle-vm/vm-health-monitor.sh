@@ -72,10 +72,33 @@ def check_disk():
     return (True, f"{pct}% used ({free_gb} GB free)")
 
 def check_manifest():
+    import json as _json
+    import subprocess as _sp
     p = "/opt/streaming/afostodata/manifest.json"
     if not os.path.isfile(p) or os.path.getsize(p) < 100:
         return (False, "manifest.json missing or empty")
-    return (True, f"{os.path.getsize(p) // 1024} KB")
+    try:
+        with open(p, "r", encoding="utf-8") as f:
+            items = _json.load(f)
+    except Exception as e:
+        return (False, f"manifest.json invalid JSON: {e}")
+    sample = None
+    for it in items if isinstance(items, list) else []:
+        fid = it.get("id", "")
+        ext = os.path.splitext(it.get("name", ""))[1].lower()
+        if fid and ext in (".mp3", ".m4a", ".ogg", ".wav", ".flac", ".aac", ".opus", ".epub", ".pdf"):
+            sample = f"{fid}{ext}"
+            break
+    if sample:
+        r = _sp.run(
+            ["docker", "exec", "caddy", "test", "-r", f"/srv/afostodata/by-id/{sample}"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        if r.returncode != 0:
+            return (False, f"by-id symlink unreadable in caddy ({sample}) - restart caddy")
+    return (True, f"{len(items)} items ({os.path.getsize(p) // 1024} KB)")
 
 checks = {}
 for label, res in [
