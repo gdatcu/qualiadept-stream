@@ -1,8 +1,18 @@
+<IfModule mod_mime.c>
+  AddType application/vnd.android.package-archive .apk
+  AddType application/json .json
+</IfModule>
+
 <IfModule mod_headers.c>
-  <FilesMatch "^(index\.html|sw\.js|registerSW\.js|manifest\.webmanifest)$">
+  <FilesMatch "^(index\.html|sw\.js|registerSW\.js|manifest\.webmanifest|app-version\.json)$">
     Header set Cache-Control "no-cache, no-store, must-revalidate"
     Header set Pragma "no-cache"
     Header set Expires "0"
+  </FilesMatch>
+  <FilesMatch "^app-version\.json$">
+    Header set Access-Control-Allow-Origin "*"
+    Header set Access-Control-Allow-Methods "GET, OPTIONS"
+    Header set Access-Control-Allow-Headers "Content-Type, Cache-Control"
   </FilesMatch>
 </IfModule>
 
@@ -11,6 +21,7 @@
   RewriteBase /
   RewriteRule ^index\.html$ - [L]
   RewriteRule ^assets/ - [L]
+  RewriteRule ^downloads/ - [L]
   RewriteCond %{REQUEST_FILENAME} !-f
   RewriteCond %{REQUEST_FILENAME} !-d
   RewriteRule . /index.html [L]

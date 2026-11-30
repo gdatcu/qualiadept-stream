@@ -163,6 +163,8 @@ export interface AuthSession {
   isDemo: boolean;
   isAdmin?: boolean;
   isHidden?: boolean;
+  signedInAt?: number;
+  lastVerifiedAt?: number;
 }
 
 export type ParentalTier = 'adult' | 'teen' | 'kids';

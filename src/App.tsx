@@ -23,15 +23,18 @@ import {
   fetchPersonItems,
   fetchResumeItems,
   fetchUserViews,
+  hydratePersistentAuthStorage,
   loadCachedLibrary,
   loadSavedSession,
-  refreshSessionProfile,
   removeFromContinueWatching,
   removeSavedProfile,
+  revokeServerSession,
   saveCachedLibrary,
   searchJellyfinCatalog,
+  subscribeSessionUpdates,
   toggleFavorite,
   togglePlayedStatus,
+  verifyAndRefreshSession,
 } from './services/jellyfin';
 import {
   listActiveDownloads,
@@ -83,6 +86,23 @@ export const App: React.FC = () => {
   const [session, setSession] = useState<AuthSession | null>(() => loadSavedSession());
   const [switchingProfile, setSwitchingProfile] = useState(false);
 
+  useEffect(() => {
+    let active = true;
+    const unsubscribe = subscribeSessionUpdates((updated) => {
+      if (active) {
+        setSession(updated);
+      }
+    });
+    hydratePersistentAuthStorage().then(({ session: hydrated }) => {
+      if (!active || !hydrated) return;
+      setSession((curr) => curr || hydrated);
+    });
+    return () => {
+      active = false;
+      unsubscribe();
+    };
+  }, []);
+
   return (
     <I18nProvider
       activeUserId={switchingProfile ? null : session?.userId}
@@ -116,6 +136,7 @@ const AppContent: React.FC<AppContentProps> = ({
   const tRef = useRef(t);
   tRef.current = t;
   const [sessionNotice, setSessionNotice] = useState<string | null>(null);
+  const [expiredUsername, setExpiredUsername] = useState<string | null>(null);
   const [items, setItems] = useState<MediaItem[]>(() => {
     const saved = loadSavedSession();
     if (!saved || saved.isDemo) return [];
@@ -209,20 +230,40 @@ const AppContent: React.FC<AppContentProps> = ({
     return () => window.clearTimeout(timer);
   }, []);
 
-  // Automatically check GitHub Releases for a newer signed Android APK 2s after app startup
+  // Automatically check Hostico app-version.json (with GitHub fallback) for a newer signed Android APK
+  // 2s after startup and whenever returning to the foreground (throttled every 10 min)
   useEffect(() => {
     if (!isCapacitorNativeApp()) return;
     let active = true;
-    const timer = window.setTimeout(() => {
+    let lastCheckedAt = 0;
+
+    const runCheck = () => {
+      if (!active || navigator.onLine === false || playingItemRef.current) return;
+      const now = Date.now();
+      if (now - lastCheckedAt < 10 * 60_000) return;
+      lastCheckedAt = now;
       checkForAppUpdate().then((info) => {
         if (active && info) {
           setAvailableUpdate(info);
         }
       });
-    }, 2000);
+    };
+
+    const timer = window.setTimeout(runCheck, 2000);
+    const onForeground = () => {
+      if (document.visibilityState && document.visibilityState !== 'visible') return;
+      runCheck();
+    };
+
+    document.addEventListener('visibilitychange', onForeground);
+    document.addEventListener('resume', onForeground);
+    window.addEventListener('online', runCheck);
     return () => {
       active = false;
       window.clearTimeout(timer);
+      document.removeEventListener('visibilitychange', onForeground);
+      document.removeEventListener('resume', onForeground);
+      window.removeEventListener('online', runCheck);
     };
   }, []);
 
@@ -249,6 +290,7 @@ const AppContent: React.FC<AppContentProps> = ({
     setSelectedItem(null);
     setPlayingItem(null);
     setError(null);
+    setExpiredUsername(expiredSession.isDemo ? null : expiredSession.username);
     setSessionNotice(tRef.current.sessionExpiredNotice);
   }, [setSession, setSwitchingProfile]);
 
@@ -370,30 +412,62 @@ const AppContent: React.FC<AppContentProps> = ({
     return initTvNavigation();
   }, []);
 
-  // Auto-recover when mobile network returns or app comes back to foreground
+  // Auto-recover & silently revalidate token when network returns, app comes to foreground, or periodically
   useEffect(() => {
+    const revalidateInBackground = (active: AuthSession) => {
+      verifyAndRefreshSession(active).then((result) => {
+        if (result.status === 'valid') {
+          if (
+            result.session.accessToken !== active.accessToken ||
+            result.session.isAdmin !== active.isAdmin ||
+            result.session.isHidden !== active.isHidden ||
+            result.session.username !== active.username
+          ) {
+            setSession(result.session);
+          }
+        } else if (result.status === 'unauthorized' && !playingItemRef.current) {
+          handleSessionExpired(active);
+        }
+      });
+    };
+
     const onOnline = () => {
       const active = sessionRef.current;
       if (!active || active.isDemo) return;
+      revalidateInBackground(active);
       if (errorRef.current || itemsRef.current.length === 0 || Date.now() - lastSyncTsRef.current > 30_000) {
         loadLibrary(active, { background: itemsRef.current.length > 0 });
       }
     };
-    const onVisibility = () => {
-      if (document.visibilityState !== 'visible') return;
+    const onForeground = () => {
+      if (document.visibilityState && document.visibilityState !== 'visible') return;
       const active = sessionRef.current;
-      if (!active || active.isDemo || playingItemRef.current || navigator.onLine === false) return;
-      if (errorRef.current || Date.now() - lastSyncTsRef.current > 60_000) {
+      if (!active || active.isDemo || navigator.onLine === false) return;
+      const lastVerified = active.lastVerifiedAt || 0;
+      if (Date.now() - lastVerified > 60_000) {
+        revalidateInBackground(active);
+      }
+      if (!playingItemRef.current && (errorRef.current || Date.now() - lastSyncTsRef.current > 60_000)) {
         loadLibrary(active, { background: itemsRef.current.length > 0 });
       }
     };
+    const keepAliveTimer = window.setInterval(() => {
+      if (document.visibilityState !== 'visible' || navigator.onLine === false) return;
+      const active = sessionRef.current;
+      if (!active || active.isDemo) return;
+      revalidateInBackground(active);
+    }, 15 * 60_000);
+
     window.addEventListener('online', onOnline);
-    document.addEventListener('visibilitychange', onVisibility);
+    document.addEventListener('visibilitychange', onForeground);
+    document.addEventListener('resume', onForeground);
     return () => {
+      window.clearInterval(keepAliveTimer);
       window.removeEventListener('online', onOnline);
-      document.removeEventListener('visibilitychange', onVisibility);
+      document.removeEventListener('visibilitychange', onForeground);
+      document.removeEventListener('resume', onForeground);
     };
-  }, [loadLibrary]);
+  }, [loadLibrary, handleSessionExpired, setSession]);
 
   // Samsung Android / Mobile Back button navigation guard (works in Chrome, PWA & Capacitor APK):
   // Navigates back through Update -> Profile Switch -> Player -> Detail -> Search -> Tabs -> Home, then asks for double-Back to exit.
@@ -520,20 +594,26 @@ const AppContent: React.FC<AppContentProps> = ({
     }
     loadLibrary(session);
     if (!session.isDemo) {
-      refreshSessionProfile(session).then((refreshed) => {
-        if (
-          refreshed.isAdmin !== session.isAdmin ||
-          refreshed.isHidden !== session.isHidden ||
-          refreshed.username !== session.username
-        ) {
-          setSession(refreshed);
+      verifyAndRefreshSession(session).then((result) => {
+        if (result.status === 'valid') {
+          if (
+            result.session.accessToken !== session.accessToken ||
+            result.session.isAdmin !== session.isAdmin ||
+            result.session.isHidden !== session.isHidden ||
+            result.session.username !== session.username
+          ) {
+            setSession(result.session);
+          }
+        } else if (result.status === 'unauthorized') {
+          handleSessionExpired(session);
         }
       });
     }
-  }, [activeSessionKey, loadLibrary]);
+  }, [activeSessionKey, loadLibrary, handleSessionExpired, setSession]);
 
   const handleLogin = (nextSession: AuthSession) => {
     setSessionNotice(null);
+    setExpiredUsername(null);
     setSession(nextSession);
     setSwitchingProfile(false);
     setSelectedItem(null);
@@ -544,6 +624,7 @@ const AppContent: React.FC<AppContentProps> = ({
 
   const handleSignOut = () => {
     if (session && !session.isDemo) {
+      void revokeServerSession(session);
       removeSavedProfile(session.userId);
       if (session.isHidden) {
         clearCachedLibrary(session.userId);
@@ -552,6 +633,7 @@ const AppContent: React.FC<AppContentProps> = ({
     clearSession();
     setSession(null);
     setSessionNotice(null);
+    setExpiredUsername(null);
     setSwitchingProfile(false);
     setItems([]);
     setResumeItems([]);
@@ -810,6 +892,7 @@ const AppContent: React.FC<AppContentProps> = ({
           onCancel={session ? () => setSwitchingProfile(false) : undefined}
           activeUserId={session?.userId}
           sessionNotice={switchingProfile ? null : sessionNotice}
+          prefillUsername={switchingProfile ? null : expiredUsername}
         />
         {availableUpdate && (
           <UpdateModal update={availableUpdate} onClose={() => setAvailableUpdate(null)} />

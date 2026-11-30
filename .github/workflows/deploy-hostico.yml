@@ -49,6 +49,8 @@ jobs:
             **/.git*
             **/.git*/**
             **/node_modules/**
+            downloads/**
+            **/downloads/**
 
   build-android-apk:
     name: Build Qualiadept Stream Android APK
@@ -57,6 +59,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -170,20 +174,147 @@ jobs:
           sys.exit("ERROR: Could not parse Qualiadept certificate DER!")
           PY
 
-      - name: Prepare versioned APK & Samsung Tizen TV package
+      - name: Prepare versioned APK, update manifest & Samsung Tizen TV package
         env:
           VITE_APP_VERSION: "1.0.${{ github.run_number }}"
+          RUN_NUMBER: ${{ github.run_number }}
         run: |
           mkdir -p release-assets
-          cp android/app/build/outputs/apk/debug/app-debug.apk "release-assets/Qualiadept-Stream-v1.0.${{ github.run_number }}.apk"
+          APK_NAME="Qualiadept-Stream-v1.0.${{ github.run_number }}.apk"
+          cp android/app/build/outputs/apk/debug/app-debug.apk "release-assets/$APK_NAME"
           node scripts/build-tizen.mjs
           (cd tizen-dist && zip -qr "../release-assets/Qualiadept-Stream-Samsung-TV-Tizen-v1.0.${{ github.run_number }}.zip" .)
+          python3 - <<'PY'
+          import datetime, json, os, subprocess
+
+          run_num = int(os.environ["RUN_NUMBER"])
+          version_name = f"1.0.{run_num}"
+          apk_name = f"Qualiadept-Stream-v{version_name}.apk"
+          apk_url = f"https://stream.qualiadept.eu/downloads/{apk_name}"
+          github_apk_url = f"https://github.com/gdatcu/qualiadept-stream/releases/download/v{version_name}/{apk_name}"
+          release_url = f"https://github.com/gdatcu/qualiadept-stream/releases/tag/v{version_name}"
+
+          prev_tag = ""
+          try:
+              prev_tag = subprocess.check_output(
+                  ["git", "describe", "--tags", "--abbrev=0", "--match", "v1.0.*"],
+                  text=True,
+                  stderr=subprocess.DEVNULL,
+              ).strip()
+          except Exception:
+              prev_tag = ""
+
+          log_range = f"{prev_tag}..HEAD" if prev_tag else "-n 5"
+          cmd = ["git", "log", "--no-merges", "--pretty=format:%s", log_range] if prev_tag else ["git", "log", "--no-merges", "-n", "5", "--pretty=format:%s"]
+          try:
+              raw_commits = subprocess.check_output(cmd, text=True).splitlines()
+          except Exception:
+              raw_commits = []
+
+          changelog = [c.strip() for c in raw_commits if c.strip()][:12]
+          if not changelog:
+              changelog = ["Îmbunătățiri de stabilitate și redare"]
+
+          manifest = {
+              "versionName": version_name,
+              "versionCode": run_num,
+              "apkName": apk_name,
+              "apkUrl": apk_url,
+              "githubApkUrl": github_apk_url,
+              "releaseUrl": release_url,
+              "publishedAt": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+              "changelog": changelog,
+          }
+          with open("release-assets/app-version.json", "w", encoding="utf-8") as f:
+              json.dump(manifest, f, indent=2, ensure_ascii=False)
+
+          bullets = "\n".join(f"- {line}" for line in changelog)
+          notes = (
+              f"Versiune nouă pentru **Qualiadept Stream v{version_name}** (1-la-1 cu `https://stream.qualiadept.eu`).\n\n"
+              f"### Ce este nou\n{bullets}\n\n"
+              f"- **Android:** descarcă `.apk` direct din aplicație (sau de pe [stream.qualiadept.eu]({apk_url})) și apasă **Update**.\n"
+              f"- **Samsung Smart TV (Tizen / QLED 43Q60D):** descarcă pachetul `.zip` pentru Tizen Studio (vezi `tizen/INSTALL_SAMSUNG_43Q60D.md`).\n"
+          )
+          with open("release-assets/release-notes.md", "w", encoding="utf-8") as f:
+              f.write(notes)
+
+          print("Generated manifest:", manifest)
+          PY
+
+      - name: Publish APK & app-version.json to Hostico via FTPS
+        env:
+          FTP_SERVER: ${{ secrets.FTP_SERVER }}
+          FTP_USERNAME: ${{ secrets.FTP_USERNAME }}
+          FTP_PASSWORD: ${{ secrets.FTP_PASSWORD }}
+          FTP_SERVER_DIR: ${{ secrets.FTP_SERVER_DIR }}
+          RUN_NUMBER: ${{ github.run_number }}
+        run: |
+          python3 - <<'PY'
+          import ftplib, os, re, ssl
+
+          server = os.environ["FTP_SERVER"].strip()
+          user = os.environ["FTP_USERNAME"].strip()
+          password = os.environ["FTP_PASSWORD"]
+          base_dir = os.environ.get("FTP_SERVER_DIR", "").strip()
+          run_num = int(os.environ["RUN_NUMBER"])
+          apk_name = f"Qualiadept-Stream-v1.0.{run_num}.apk"
+
+          ctx = ssl._create_unverified_context()
+          ftps = ftplib.FTP_TLS(context=ctx)
+          ftps.connect(server, 21, timeout=30)
+          ftps.login(user, password)
+          ftps.prot_p()
+          ftps.set_pasv(True)
+
+          if base_dir and base_dir not in (".", "./"):
+              clean_dir = base_dir.strip("/")
+              for part in clean_dir.split("/"):
+                  if part and part != ".":
+                      ftps.cwd(part)
+
+          try:
+              ftps.cwd("downloads")
+          except ftplib.error_perm:
+              ftps.mkd("downloads")
+              ftps.cwd("downloads")
+
+          with open(f"release-assets/{apk_name}", "rb") as f:
+              ftps.storbinary(f"STOR {apk_name}", f)
+          print("Uploaded APK to Hostico:", apk_name)
+
+          with open("release-assets/app-version.json", "rb") as f:
+              ftps.storbinary("STOR app-version.json", f)
+          print("Uploaded app-version.json to Hostico")
+
+          def extract_ver_code(name: str) -> int:
+              m = re.search(r"(\d+)\.apk$", name)
+              return int(m.group(1)) if m else 0
+
+          try:
+              apks = sorted(
+                  [n for n in ftps.nlst() if n.endswith(".apk") and n.startswith("Qualiadept-Stream-")],
+                  key=extract_ver_code,
+              )
+              for old in apks[:-2]:
+                  try:
+                      ftps.delete(old)
+                      print("Cleaned old APK:", old)
+                  except Exception:
+                      pass
+          except Exception:
+              pass
+
+          ftps.quit()
+          PY
 
       - name: Upload APK & Tizen TV Artifacts
         uses: actions/upload-artifact@v4
         with:
           name: Qualiadept-Stream-Releases
-          path: release-assets/*
+          path: |
+            release-assets/*.apk
+            release-assets/*.zip
+            release-assets/app-version.json
           retention-days: 30
 
       - name: Publish GitHub Release
@@ -191,10 +322,7 @@ jobs:
         with:
           tag_name: v1.0.${{ github.run_number }}
           name: "Qualiadept Stream v1.0.${{ github.run_number }} (Android + Samsung TV)"
-          body: |
-            Versiune nouă pentru **Qualiadept Stream** (1-la-1 cu `https://stream.qualiadept.eu`).
-            - **Android:** descarcă `.apk` și apasă **Update** direct pe telefon.
-            - **Samsung Smart TV (Tizen / QLED 43Q60D):** descarcă pachetul `.zip` pentru Tizen Studio (vezi `tizen/INSTALL_SAMSUNG_43Q60D.md`).
+          body_path: release-assets/release-notes.md
           files: |
             release-assets/Qualiadept-Stream-v1.0.${{ github.run_number }}.apk
             release-assets/Qualiadept-Stream-Samsung-TV-Tizen-v1.0.${{ github.run_number }}.zip

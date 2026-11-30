@@ -440,11 +440,13 @@ const EN_STRINGS = {
   updateAvailable: 'Update Available',
   updateReadyDesc:
     'A newer version of Qualiadept Stream is ready with the latest playback improvements and fixes.',
+  whatsNewInUpdate: "What's new in this version",
   downloadStarted: 'Download started!',
   updateNow: 'Update Now',
   downloadAgain: 'Download Again',
   later: 'Later',
   openReleasePage: 'Open release page',
+  alternativeMirrorDownload: 'Direct GitHub APK mirror',
 
   // Family Admin View
   adminOnlyTitle: 'Administrator Access Only',
@@ -718,11 +720,13 @@ const RO_STRINGS: typeof EN_STRINGS = {
   updateAvailable: 'Actualizare disponibilă',
   updateReadyDesc:
     'O versiune nouă Qualiadept Stream este disponibilă cu cele mai noi îmbunătățiri de redare.',
+  whatsNewInUpdate: 'Ce este nou în această versiune',
   downloadStarted: 'Descărcarea a început!',
   updateNow: 'Actualizează acum',
   downloadAgain: 'Descarcă din nou',
   later: 'Mai târziu',
   openReleasePage: 'Deschide pagina versiunii',
+  alternativeMirrorDownload: 'Link alternativ APK (GitHub)',
 
   // Family Admin View
   adminOnlyTitle: 'Acces doar pentru administrator',

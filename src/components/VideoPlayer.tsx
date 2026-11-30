@@ -28,6 +28,7 @@ import {
   X,
 } from 'lucide-react';
 import {
+  buildAuthHeader,
   fetchItemDetails,
   fetchNextEpisode,
   getCastPlaybackInfo,
@@ -1970,7 +1971,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
 
     const authHeader =
       !currentSession.isDemo && currentSession.accessToken
-        ? `MediaBrowser Client="Qualiadept Stream", Device="Web", DeviceId="qualiadept-web", Version="1.0.0", Token="${currentSession.accessToken}"`
+        ? buildAuthHeader(currentSession.accessToken)
         : undefined;
 
     fetchSubtitleCues(selectedSub.url, authHeader, controller.signal, (partialCues) => {
