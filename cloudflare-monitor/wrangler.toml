@@ -1,0 +1,25 @@
+name = "qualiadept-discord-monitor"
+main = "src/index.js"
+compatibility_date = "2026-11-01"
+
+# Free Cloudflare Workers Cron: runs every 5 minutes (288/day << 100,000/day free limit)
+[triggers]
+crons = ["*/5 * * * *"]
+
+[vars]
+MANIFEST_URL = "https://media.qualiadept.eu/afostodata/manifest.json"
+JELLYFIN_HEALTH_URL = "https://media.qualiadept.eu/health"
+# Optional: set to your A Fost Odata web URL (e.g. "https://afostodata.ro/") or leave empty
+FRONTEND_URL = ""
+MIN_MANIFEST_ITEMS = "5000"
+# Require 2 consecutive failures (~10 min) before alerting Discord to avoid transient hiccups
+FAIL_THRESHOLD = "2"
+# Hour in UTC (0-23) for optional daily "all OK" digest, or "-1" to disable
+DAILY_SUMMARY_HOUR_UTC = "7"
+
+# Optional (recommended for zero-spam state transition alerts & recovery timing):
+# Create a free KV namespace in Cloudflare Dashboard -> Workers & Pages -> KV (or `npx wrangler kv namespace create STATE_KV`),
+# then uncomment and replace the id below:
+# [[kv_namespaces]]
+# binding = "STATE_KV"
+# id = "YOUR_KV_NAMESPACE_ID"
