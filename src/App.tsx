@@ -302,7 +302,7 @@ const AppContent: React.FC<AppContentProps> = ({
       fetchResumeItems(activeSession)
         .then((nextResume) => {
           setResumeItems(nextResume);
-          if (!activeSession.isHidden && itemsRef.current.length > 0) {
+          if (itemsRef.current.length > 0) {
             saveCachedLibrary(activeSession.userId, itemsRef.current, nextResume);
           }
         })
@@ -316,10 +316,9 @@ const AppContent: React.FC<AppContentProps> = ({
 
   const loadLibrary = useCallback(
     async (activeSession: AuthSession, options?: { background?: boolean }) => {
-      const cached =
-        !activeSession.isDemo && !activeSession.isHidden
-          ? loadCachedLibrary(activeSession.userId)
-          : null;
+      const cached = !activeSession.isDemo
+        ? loadCachedLibrary(activeSession.userId)
+        : null;
       const hasVisibleCatalog = Boolean(options?.background || (cached && cached.items.length > 0));
 
       if (!hasVisibleCatalog) {
@@ -340,7 +339,7 @@ const AppContent: React.FC<AppContentProps> = ({
         setLibraryViews(views);
         setCollections(boxSets);
         setNextUpItems(nextUp);
-        if (!activeSession.isDemo && !activeSession.isHidden) {
+        if (!activeSession.isDemo) {
           saveCachedLibrary(activeSession.userId, library, resume);
         }
       } catch (err) {
@@ -577,19 +576,13 @@ const AppContent: React.FC<AppContentProps> = ({
   useEffect(() => {
     if (!session) return;
     if (!session.isDemo) {
-      if (session.isHidden) {
-        clearCachedLibrary(session.userId);
+      const cached = loadCachedLibrary(session.userId);
+      if (cached) {
+        setItems(cached.items);
+        setResumeItems(cached.resumeItems);
+      } else {
         setItems([]);
         setResumeItems([]);
-      } else {
-        const cached = loadCachedLibrary(session.userId);
-        if (cached) {
-          setItems(cached.items);
-          setResumeItems(cached.resumeItems);
-        } else {
-          setItems([]);
-          setResumeItems([]);
-        }
       }
     }
     loadLibrary(session);

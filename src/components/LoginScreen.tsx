@@ -27,7 +27,7 @@ import {
   saveSession,
 } from '../services/jellyfin';
 import { APP_VERSION_NAME } from '../services/appUpdate';
-import type { AuthSession, PublicUserProfile } from '../types/media';
+import type { AuthSession } from '../types/media';
 import { isTizenTv } from '../utils/tvNavigation';
 import { BrandLogo } from './BrandLogo';
 
@@ -70,7 +70,6 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
 }) => {
   const { lang, setLang, t } = useI18n();
   const [savedProfiles, setSavedProfiles] = useState<AuthSession[]>(() => loadSavedProfiles());
-  const [publicUsers, setPublicUsers] = useState<PublicUserProfile[]>([]);
   const [serverUrl, setServerUrl] = useState(
     () => savedProfiles[0]?.serverUrl || DEFAULT_SERVER_URL
   );
@@ -108,26 +107,22 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
   }, [prefillUsername]);
 
   useEffect(() => {
+    if (savedProfiles.length === 0) return;
     let active = true;
     fetchPublicUsers(serverUrl).then((list) => {
       if (!active || list === null) return;
       const pruned = pruneHiddenSavedProfiles(serverUrl, new Set(list.map((u) => u.id)));
       setSavedProfiles(pruned);
-      setPublicUsers(list);
-      if (list.length > 0 && pruned.length === 0 && !username && !prefillUsername) {
-        setShowLoginForm(false);
-      } else if (list.length === 0 && pruned.length === 0) {
+      if (pruned.length === 0) {
         setShowLoginForm(true);
       }
     });
     return () => {
       active = false;
     };
-  }, [serverUrl, prefillUsername]);
+  }, [serverUrl, savedProfiles.length]);
 
-  const savedIds = new Set(savedProfiles.map((p) => p.userId));
-  const extraPublicProfiles = publicUsers.filter((u) => !savedIds.has(u.id));
-  const hasAnyProfiles = savedProfiles.length > 0 || extraPublicProfiles.length > 0;
+  const hasAnyProfiles = savedProfiles.length > 0;
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -152,18 +147,11 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
     onLogin(profile);
   };
 
-  const handleSelectPublicUser = (pub: PublicUserProfile) => {
-    setUsername(pub.name);
-    setPassword('');
-    setError(null);
-    setShowLoginForm(true);
-  };
-
   const handleRemoveSaved = (userId: string) => {
     removeSavedProfile(userId);
     const next = loadSavedProfiles();
     setSavedProfiles(next);
-    if (next.length === 0 && extraPublicProfiles.length === 0) {
+    if (next.length === 0) {
       setManagingProfiles(false);
       setShowLoginForm(true);
     }
@@ -347,44 +335,6 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
                   </div>
                 );
               })}
-
-              {extraPublicProfiles.map((pub, idx) => (
-                <button
-                  key={pub.id}
-                  data-tv-card={isTv ? 'true' : undefined}
-                  data-tv-default-focus={isTv && savedProfiles.length === 0 && idx === 0 ? 'true' : undefined}
-                  onClick={() => handleSelectPublicUser(pub)}
-                  className={
-                    isTv
-                      ? 'group flex w-40 flex-col items-center focus:outline-none'
-                      : 'group flex flex-col items-center rounded-2xl border border-white/10 bg-white/5 p-4 transition hover:scale-[1.03] hover:border-violet-400/50 hover:bg-white/10'
-                  }
-                >
-                  <div
-                    className={`tv-card-frame flex items-center justify-center bg-gradient-to-br ${getAvatarGradient(
-                      pub.name
-                    )} font-black text-white shadow-xl ${
-                      isTv
-                        ? 'h-32 w-32 rounded-3xl border-2 border-white/20 text-5xl'
-                        : 'h-16 w-16 rounded-2xl text-2xl'
-                    }`}
-                  >
-                    {pub.name.charAt(0).toUpperCase()}
-                  </div>
-                  <span
-                    className={
-                      isTv
-                        ? 'tv-card-title mt-3.5 max-w-full truncate text-lg font-bold text-zinc-200'
-                        : 'mt-3 max-w-full truncate text-sm font-bold text-white'
-                    }
-                  >
-                    {pub.name}
-                  </span>
-                  <span className={isTv ? 'mt-0.5 text-xs text-zinc-400' : 'mt-0.5 text-[10px] text-zinc-400'}>
-                    {pub.hasPassword ? t.passwordProtected : t.signIn}
-                  </span>
-                </button>
-              ))}
 
               {/* Add / Sign In Another Account */}
               <button

@@ -27,12 +27,11 @@ function detectInitialDefaultLanguage(): AppLanguage {
 
 export function getSavedLanguageForProfile(
   userId?: string | null,
-  isHidden?: boolean
+  _isHidden?: boolean
 ): AppLanguage {
   if (userId) {
     try {
-      const store = isHidden ? sessionStorage : localStorage;
-      const profileSaved = store.getItem(`${PROFILE_LANG_PREFIX}${userId}`);
+      const profileSaved = localStorage.getItem(`${PROFILE_LANG_PREFIX}${userId}`);
       if (isValidLang(profileSaved)) return profileSaved;
     } catch {
       // Ignore storage errors
@@ -878,18 +877,15 @@ export const I18nProvider: React.FC<{
       currentActiveLanguage = next;
       setLangState(next);
       try {
-        if (!isHiddenProfile) {
-          localStorage.setItem(DEFAULT_LANG_KEY, next);
-        }
+        localStorage.setItem(DEFAULT_LANG_KEY, next);
         if (activeUserId) {
-          const store = isHiddenProfile ? sessionStorage : localStorage;
-          store.setItem(`${PROFILE_LANG_PREFIX}${activeUserId}`, next);
+          localStorage.setItem(`${PROFILE_LANG_PREFIX}${activeUserId}`, next);
         }
       } catch {
         // Ignore storage quota errors
       }
     },
-    [activeUserId, isHiddenProfile]
+    [activeUserId]
   );
 
   const toggleLang = useCallback(() => {
