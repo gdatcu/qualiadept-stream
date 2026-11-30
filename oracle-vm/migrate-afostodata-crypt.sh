@@ -118,8 +118,27 @@ sleep 4
 echo "==> 7. Rebuilding index while preserving all existing IDs..."
 sudo /usr/local/bin/sync-afostodata-index.sh
 
-echo "==> 8. Verifying live CDN endpoint..."
+echo "==> 7b. Restarting Caddy so container bind mounts attach to fresh FUSE mount..."
+sudo docker compose -f /opt/streaming/docker-compose.yml restart caddy
+sleep 3
+
+echo "==> 8. Verifying live CDN endpoint (manifest + sample by-id)..."
 curl -fsS -I https://media.qualiadept.eu/afostodata/manifest.json | head -n 5
+SAMPLE_PATH=$(python3 -c '
+import json, os
+with open("/opt/streaming/afostodata/manifest.json") as f:
+    d = json.load(f)
+for it in d:
+    fid = it.get("id", "")
+    ext = os.path.splitext(it.get("name", ""))[1].lower()
+    if fid and ext in (".mp3", ".m4a", ".ogg", ".wav", ".flac", ".aac", ".opus", ".epub", ".pdf"):
+        print(f"{fid}{ext}")
+        break
+')
+if [ -n "$SAMPLE_PATH" ]; then
+  echo "Testing sample: https://media.qualiadept.eu/afostodata/by-id/$SAMPLE_PATH"
+  curl -fsS -r 0-15 -o /dev/null -w "HTTP %{http_code} (%{size_download} bytes)\n" "https://media.qualiadept.eu/afostodata/by-id/$SAMPLE_PATH"
+fi
 
 cat <<'EOF'
 
