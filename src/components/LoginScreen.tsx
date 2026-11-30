@@ -20,11 +20,13 @@ import {
   authenticateJellyfin,
   createDemoSession,
   fetchPublicUsers,
+  hydratePersistentAuthStorage,
   loadSavedProfiles,
   pruneHiddenSavedProfiles,
   removeSavedProfile,
   saveSession,
 } from '../services/jellyfin';
+import { APP_VERSION_NAME } from '../services/appUpdate';
 import type { AuthSession, PublicUserProfile } from '../types/media';
 import { isTizenTv } from '../utils/tvNavigation';
 import { BrandLogo } from './BrandLogo';
@@ -36,6 +38,8 @@ interface LoginScreenProps {
   activeUserId?: string;
   /** Informational banner shown when redirected back due to an expired/revoked session */
   sessionNotice?: string | null;
+  /** Optional username to pre-fill when re-authenticating after a revoked server token */
+  prefillUsername?: string | null;
 }
 
 const AVATAR_GRADIENTS = [
@@ -62,6 +66,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
   onCancel,
   activeUserId,
   sessionNotice,
+  prefillUsername,
 }) => {
   const { lang, setLang, t } = useI18n();
   const [savedProfiles, setSavedProfiles] = useState<AuthSession[]>(() => loadSavedProfiles());
@@ -71,13 +76,36 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
   );
   const [showAdvancedServer, setShowAdvancedServer] = useState(false);
 
-  const [username, setUsername] = useState('');
+  const [username, setUsername] = useState(() => prefillUsername || '');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [managingProfiles, setManagingProfiles] = useState(false);
-  const [showLoginForm, setShowLoginForm] = useState(() => loadSavedProfiles().length === 0);
+  const [showLoginForm, setShowLoginForm] = useState(
+    () => Boolean(prefillUsername) || loadSavedProfiles().length === 0
+  );
+
+  useEffect(() => {
+    if (!prefillUsername) return;
+    setUsername(prefillUsername);
+    setShowLoginForm(true);
+  }, [prefillUsername]);
+
+  useEffect(() => {
+    let active = true;
+    hydratePersistentAuthStorage().then(({ profiles }) => {
+      if (!active || profiles.length === 0) return;
+      setSavedProfiles(profiles);
+      setServerUrl((prev) => prev || profiles[0]?.serverUrl || DEFAULT_SERVER_URL);
+      if (!prefillUsername) {
+        setShowLoginForm(false);
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, [prefillUsername]);
 
   useEffect(() => {
     let active = true;
@@ -86,7 +114,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
       const pruned = pruneHiddenSavedProfiles(serverUrl, new Set(list.map((u) => u.id)));
       setSavedProfiles(pruned);
       setPublicUsers(list);
-      if (list.length > 0 && pruned.length === 0 && !username) {
+      if (list.length > 0 && pruned.length === 0 && !username && !prefillUsername) {
         setShowLoginForm(false);
       } else if (list.length === 0 && pruned.length === 0) {
         setShowLoginForm(true);
@@ -95,7 +123,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
     return () => {
       active = false;
     };
-  }, [serverUrl]);
+  }, [serverUrl, prefillUsername]);
 
   const savedIds = new Set(savedProfiles.map((p) => p.userId));
   const extraPublicProfiles = publicUsers.filter((u) => !savedIds.has(u.id));
@@ -563,7 +591,8 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
         )}
 
         <p className="mt-6 text-center text-xs text-zinc-500">
-          {t.hostedOn} <span className="text-zinc-300">qualiadept.eu</span>
+          {t.hostedOn} <span className="text-zinc-300">qualiadept.eu</span> ·{' '}
+          <span className="text-zinc-400">v{APP_VERSION_NAME}</span>
         </p>
       </div>
     </div>

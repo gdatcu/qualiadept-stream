@@ -32,11 +32,42 @@ import {
   prefetchSubtitleCues,
 } from '../utils/subtitles';
 
+import { isTizenTv } from '../utils/tvNavigation';
+import { APP_VERSION_NAME, isCapacitorNativeApp } from './appUpdate';
+import {
+  hydratePersistentKey,
+  persistentGetSync,
+  persistentRemove,
+  persistentSet,
+  requestPersistentBrowserStorage,
+} from './persistentStorage';
+
 const SESSION_STORAGE_KEY = 'qualiadept_stream_session_v1';
 const SAVED_PROFILES_KEY = 'qualiadept_stream_profiles_v1';
 const LIBRARY_CACHE_PREFIX = 'qualiadept_library_cache_v3_';
 const DEVICE_ID_KEY = 'qualiadept_stream_device_id';
 const DEMO_FAVORITES_KEY = 'qualiadept_demo_favorites';
+
+type SessionListener = (session: AuthSession) => void;
+const sessionUpdateListeners = new Set<SessionListener>();
+const capabilityReportedTokens = new Map<string, number>();
+
+export function subscribeSessionUpdates(listener: SessionListener): () => void {
+  sessionUpdateListeners.add(listener);
+  return () => {
+    sessionUpdateListeners.delete(listener);
+  };
+}
+
+function notifySessionUpdated(session: AuthSession): void {
+  sessionUpdateListeners.forEach((fn) => {
+    try {
+      fn(session);
+    } catch {
+      // Ignore listener errors
+    }
+  });
+}
 
 export class SessionExpiredError extends Error {
   constructor(message = 'Your session expired. Please sign in again.') {
@@ -149,17 +180,36 @@ export function clearCachedLibrary(userId: string): void {
   }
 }
 
-function getDeviceId(): string {
-  let id = localStorage.getItem(DEVICE_ID_KEY);
+function getClientDeviceLabel(): string {
+  if (typeof window === 'undefined') return 'Web Browser';
+  if (isCapacitorNativeApp()) return 'Android App';
+  if (isTizenTv()) return 'Samsung Smart TV';
+  const nav = window.navigator as Navigator & { standalone?: boolean };
+  const isStandalone =
+    window.matchMedia?.('(display-mode: standalone)')?.matches || nav.standalone === true;
+  if (isStandalone) {
+    return /android|iphone|ipad|ipod/i.test(nav.userAgent || '') ? 'PWA Mobile' : 'PWA Desktop';
+  }
+  return /android|iphone|ipad|ipod/i.test(nav.userAgent || '') ? 'Mobile Browser' : 'Web Browser';
+}
+
+export function getDeviceId(): string {
+  let id = persistentGetSync(DEVICE_ID_KEY);
   if (!id) {
-    id = `web-${crypto.randomUUID()}`;
-    localStorage.setItem(DEVICE_ID_KEY, id);
+    const prefix = isCapacitorNativeApp() ? 'cap' : isTizenTv() ? 'tv' : 'web';
+    const uuid =
+      typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+        ? crypto.randomUUID()
+        : `${Date.now()}-${Math.random().toString(36).slice(2, 12)}`;
+    id = `${prefix}-${uuid}`;
+    persistentSet(DEVICE_ID_KEY, id);
   }
   return id;
 }
 
-function buildAuthHeader(token?: string): string {
-  const base = `MediaBrowser Client="QualiadeptStream", Device="Web Browser", DeviceId="${getDeviceId()}", Version="1.0.0"`;
+export function buildAuthHeader(token?: string): string {
+  const safeVersion = APP_VERSION_NAME || '1.0.0';
+  const base = `MediaBrowser Client="QualiadeptStream", Device="${getClientDeviceLabel()}", DeviceId="${getDeviceId()}", Version="${safeVersion}"`;
   return token ? `${base}, Token="${token}"` : base;
 }
 
@@ -173,7 +223,7 @@ export function normalizeServerUrl(url: string): string {
 
 export function loadSavedProfiles(): AuthSession[] {
   try {
-    const raw = localStorage.getItem(SAVED_PROFILES_KEY);
+    const raw = persistentGetSync(SAVED_PROFILES_KEY);
     const list = raw ? (JSON.parse(raw) as AuthSession[]) : [];
     // Security: NEVER keep administrator, hidden, or unverified legacy tokens in the
     // 1-tap device switcher vault. Only explicitly non-hidden (isHidden === false)
@@ -187,7 +237,7 @@ export function loadSavedProfiles(): AuthSession[] {
         Boolean(p.userId)
     );
     if (safeNonAdmin.length !== list.length) {
-      localStorage.setItem(SAVED_PROFILES_KEY, JSON.stringify(safeNonAdmin));
+      persistentSet(SAVED_PROFILES_KEY, JSON.stringify(safeNonAdmin));
     }
     const current = loadSavedSession();
     if (
@@ -198,7 +248,7 @@ export function loadSavedProfiles(): AuthSession[] {
       !safeNonAdmin.some((p) => p.userId === current.userId)
     ) {
       const merged = [current, ...safeNonAdmin];
-      localStorage.setItem(SAVED_PROFILES_KEY, JSON.stringify(merged));
+      persistentSet(SAVED_PROFILES_KEY, JSON.stringify(merged));
       return merged;
     }
     return safeNonAdmin;
@@ -213,13 +263,13 @@ export function upsertSavedProfile(session: AuthSession): void {
     const existing = loadSavedProfiles().filter((p) => p.userId !== session.userId);
     // Never cache administrator, hidden, or unverified sessions in the 1-tap switcher
     if (session.isAdmin || session.isHidden !== false) {
-      localStorage.setItem(SAVED_PROFILES_KEY, JSON.stringify(existing));
+      persistentSet(SAVED_PROFILES_KEY, JSON.stringify(existing));
       if (session.isHidden) {
         clearCachedLibrary(session.userId);
       }
       return;
     }
-    localStorage.setItem(SAVED_PROFILES_KEY, JSON.stringify([session, ...existing]));
+    persistentSet(SAVED_PROFILES_KEY, JSON.stringify([session, ...existing]));
   } catch {
     // Ignore storage errors
   }
@@ -230,6 +280,9 @@ export function pruneHiddenSavedProfiles(
   publicUserIds: Set<string>
 ): AuthSession[] {
   try {
+    if (publicUserIds.size === 0) {
+      return loadSavedProfiles();
+    }
     const cleanUrl = normalizeServerUrl(serverUrl);
     const existing = loadSavedProfiles();
     const kept: AuthSession[] = [];
@@ -242,7 +295,7 @@ export function pruneHiddenSavedProfiles(
       kept.push(profile);
     }
     if (kept.length !== existing.length) {
-      localStorage.setItem(SAVED_PROFILES_KEY, JSON.stringify(kept));
+      persistentSet(SAVED_PROFILES_KEY, JSON.stringify(kept));
     }
     return kept;
   } catch {
@@ -253,7 +306,7 @@ export function pruneHiddenSavedProfiles(
 export function removeSavedProfile(userId: string): void {
   try {
     const remaining = loadSavedProfiles().filter((p) => p.userId !== userId);
-    localStorage.setItem(SAVED_PROFILES_KEY, JSON.stringify(remaining));
+    persistentSet(SAVED_PROFILES_KEY, JSON.stringify(remaining));
   } catch {
     // Ignore storage errors
   }
@@ -263,7 +316,11 @@ export function loadSavedSession(): AuthSession | null {
   try {
     const sessionRaw = sessionStorage.getItem(SESSION_STORAGE_KEY);
     if (sessionRaw) return JSON.parse(sessionRaw) as AuthSession;
-    const localRaw = localStorage.getItem(SESSION_STORAGE_KEY);
+  } catch {
+    // Ignore sessionStorage errors
+  }
+  try {
+    const localRaw = persistentGetSync(SESSION_STORAGE_KEY);
     if (!localRaw) return null;
     return JSON.parse(localRaw) as AuthSession;
   } catch {
@@ -280,14 +337,17 @@ export function saveSession(session: AuthSession): void {
     } catch {
       // Ignore storage errors
     }
-    localStorage.removeItem(SESSION_STORAGE_KEY);
+    persistentRemove(SESSION_STORAGE_KEY);
     clearCachedLibrary(session.userId);
   } else {
-    localStorage.setItem(SESSION_STORAGE_KEY, JSON.stringify(session));
+    persistentSet(SESSION_STORAGE_KEY, JSON.stringify(session));
     try {
       sessionStorage.removeItem(SESSION_STORAGE_KEY);
     } catch {
       // Ignore storage errors
+    }
+    if (!session.isDemo) {
+      void requestPersistentBrowserStorage();
     }
   }
   if (!session.isDemo) {
@@ -296,12 +356,32 @@ export function saveSession(session: AuthSession): void {
 }
 
 export function clearSession(): void {
-  localStorage.removeItem(SESSION_STORAGE_KEY);
+  persistentRemove(SESSION_STORAGE_KEY);
   try {
     sessionStorage.removeItem(SESSION_STORAGE_KEY);
   } catch {
     // Ignore storage errors
   }
+}
+
+/**
+ * Hydrates DeviceId, active session, and saved profiles from @capacitor/preferences
+ * (Android SharedPreferences) and IndexedDB (Web/PWA) into localStorage, and backfills
+ * older localStorage-only logins so users never lose their session across updates.
+ */
+export async function hydratePersistentAuthStorage(): Promise<{
+  session: AuthSession | null;
+  profiles: AuthSession[];
+}> {
+  await Promise.all([
+    hydratePersistentKey(DEVICE_ID_KEY),
+    hydratePersistentKey(SESSION_STORAGE_KEY),
+    hydratePersistentKey(SAVED_PROFILES_KEY),
+  ]);
+  void requestPersistentBrowserStorage();
+  const session = loadSavedSession();
+  const profiles = loadSavedProfiles();
+  return { session, profiles };
 }
 
 export function createDemoSession(): AuthSession {
@@ -357,6 +437,7 @@ export async function authenticateJellyfin(
   }
 
   const data = await res.json();
+  const now = Date.now();
   const session: AuthSession = {
     serverUrl: cleanUrl,
     accessToken: data.AccessToken,
@@ -365,40 +446,179 @@ export async function authenticateJellyfin(
     isDemo: false,
     isAdmin: Boolean(data.User?.Policy?.IsAdministrator),
     isHidden: Boolean(data.User?.Policy?.IsHidden),
+    signedInAt: now,
+    lastVerifiedAt: now,
   };
   saveSession(session);
+  void reportClientCapabilities(session);
   return session;
 }
 
 /**
- * Refreshes user metadata (including IsAdministrator and IsHidden) from Jellyfin so
- * admin privileges and privacy flags stay strictly synced with server policy.
+ * Reports client capabilities to Jellyfin (throttled per device/token) so Jellyfin
+ * tracks this persistent DeviceId cleanly and keeps the device session active.
  */
-export async function refreshSessionProfile(session: AuthSession): Promise<AuthSession> {
-  if (session.isDemo) return session;
+export async function reportClientCapabilities(session: AuthSession): Promise<void> {
+  if (session.isDemo || !session.accessToken) return;
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+  const cacheKey = `${session.userId}:${session.accessToken}`;
+  const lastTs = capabilityReportedTokens.get(cacheKey) || 0;
+  if (Date.now() - lastTs < 10 * 60_000) return;
+  capabilityReportedTokens.set(cacheKey, Date.now());
   try {
-    const res = await fetch(`${session.serverUrl}/Users/Me`, {
+    await fetch(`${session.serverUrl}/Sessions/Capabilities/Full`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: buildAuthHeader(session.accessToken),
+      },
+      body: JSON.stringify({
+        PlayableMediaTypes: ['Video'],
+        SupportedCommands: [],
+        SupportsMediaControl: false,
+        SupportsPersistentIdentifier: true,
+      }),
+    });
+  } catch {
+    // Non-blocking capability heartbeat
+  }
+}
+
+export type SessionVerificationResult = {
+  status: 'valid' | 'unreachable' | 'unauthorized';
+  session: AuthSession;
+  silentReauth?: boolean;
+};
+
+/**
+ * Verifies the stored Jellyfin token against /Users/Me without ever logging the user out
+ * on offline state, network drops, timeouts, or 5xx server restarts.
+ * If Jellyfin confirms 401 twice AND the user profile has no password, silently re-mints
+ * a fresh AccessToken transparently.
+ */
+export async function verifyAndRefreshSession(
+  session: AuthSession
+): Promise<SessionVerificationResult> {
+  if (session.isDemo) return { status: 'valid', session };
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return { status: 'unreachable', session };
+  }
+
+  const probeMe = async (): Promise<Response> =>
+    fetchWithRetry(
+      `${session.serverUrl}/Users/Me`,
+      {
+        headers: { Authorization: buildAuthHeader(session.accessToken) },
+        cache: 'no-store',
+      },
+      { timeoutMs: 10_000, retries: 1 }
+    );
+
+  try {
+    let res = await probeMe();
+    if (res.status === 401) {
+      // Double-check after a short pause so a proxy/container reload never causes a false logout
+      await new Promise((r) => window.setTimeout(r, 400));
+      res = await probeMe();
+    }
+
+    if (res.ok) {
+      const data = await res.json();
+      const now = Date.now();
+      const updated: AuthSession = {
+        ...session,
+        username: data.Name || session.username,
+        isAdmin: Boolean(data.Policy?.IsAdministrator),
+        isHidden: Boolean(data.Policy?.IsHidden),
+        signedInAt: session.signedInAt || now,
+        lastVerifiedAt: now,
+      };
+      saveSession(updated);
+      void reportClientCapabilities(updated);
+      return { status: 'valid', session: updated };
+    }
+
+    if (res.status === 401) {
+      // If this profile has no password on Jellyfin, silently re-authenticate and reuse!
+      const publicList = await fetchPublicUsers(session.serverUrl);
+      const matchingPub = publicList?.find((u) => u.id === session.userId);
+      if (matchingPub && !matchingPub.hasPassword) {
+        try {
+          const fresh = await authenticateJellyfin(session.serverUrl, matchingPub.name, '');
+          notifySessionUpdated(fresh);
+          return { status: 'valid', session: fresh, silentReauth: true };
+        } catch {
+          // Fall through to unauthorized if silent re-auth fails
+        }
+      }
+      return { status: 'unauthorized', session };
+    }
+
+    return { status: 'unreachable', session };
+  } catch {
+    return { status: 'unreachable', session };
+  }
+}
+
+/**
+ * Handles a 401 received from a data endpoint safely: verifies with /Users/Me (and
+ * silently re-authenticates if possible) before ever declaring the session expired.
+ */
+async function resolveAuthFailure(
+  session: AuthSession
+): Promise<{ retry: true; session: AuthSession } | { retry: false }> {
+  const check = await verifyAndRefreshSession(session);
+  if (check.status === 'valid') {
+    if (check.session.accessToken !== session.accessToken) {
+      notifySessionUpdated(check.session);
+    }
+    return { retry: true, session: check.session };
+  }
+  if (check.status === 'unreachable') {
+    const isRo = getAppLanguage() === 'ro';
+    throw new Error(
+      isRo
+        ? 'Serverul media nu răspunde momentan. Sesiunea ta a rămas salvată — apasă Reîncearcă.'
+        : 'Media server is temporarily unreachable. Your login is still saved — tap Retry.'
+    );
+  }
+  return { retry: false };
+}
+
+/**
+ * Explicitly revokes the current token on Jellyfin ONLY when the user triggers Sign Out.
+ */
+export async function revokeServerSession(session: AuthSession): Promise<void> {
+  if (session.isDemo || !session.accessToken) return;
+  capabilityReportedTokens.delete(`${session.userId}:${session.accessToken}`);
+  try {
+    await fetch(`${session.serverUrl}/Sessions/Logout`, {
+      method: 'POST',
+      keepalive: true,
       headers: { Authorization: buildAuthHeader(session.accessToken) },
     });
-    if (!res.ok) return session;
-    const data = await res.json();
-    const updated: AuthSession = {
-      ...session,
-      username: data.Name || session.username,
-      isAdmin: Boolean(data.Policy?.IsAdministrator),
-      isHidden: Boolean(data.Policy?.IsHidden),
-    };
-    saveSession(updated);
-    return updated;
   } catch {
-    return session;
+    // Non-blocking: local logout still completes immediately even if offline
   }
+}
+
+/**
+ * Refreshes user metadata (including IsAdministrator and IsHidden) and verifies
+ * session health from Jellyfin so privileges and tokens stay synced.
+ */
+export async function refreshSessionProfile(session: AuthSession): Promise<AuthSession> {
+  const result = await verifyAndRefreshSession(session);
+  return result.session;
 }
 
 export async function fetchPublicUsers(serverUrl: string): Promise<PublicUserProfile[] | null> {
   try {
     const cleanUrl = normalizeServerUrl(serverUrl);
-    const res = await fetch(`${cleanUrl}/Users/Public`);
+    const res = await fetchWithRetry(
+      `${cleanUrl}/Users/Public`,
+      { cache: 'no-store' },
+      { timeoutMs: 10_000, retries: 1 }
+    );
     if (!res.ok) return null;
     const data = (await res.json()) as Array<{
       Id: string;
@@ -406,6 +626,7 @@ export async function fetchPublicUsers(serverUrl: string): Promise<PublicUserPro
       HasPassword?: boolean;
       PrimaryImageTag?: string;
     }>;
+    if (!Array.isArray(data)) return null;
     return data.map((u) => ({
       id: u.Id,
       name: u.Name,
@@ -579,17 +800,29 @@ export async function fetchLibraryItems(
     params.set('ParentId', parentId);
   }
 
-  const res = await fetchWithRetry(
-    `${session.serverUrl}/Users/${session.userId}/Items?${params.toString()}`,
+  let activeSession = session;
+  let res = await fetchWithRetry(
+    `${activeSession.serverUrl}/Users/${activeSession.userId}/Items?${params.toString()}`,
     {
-      headers: { Authorization: buildAuthHeader(session.accessToken) },
+      headers: { Authorization: buildAuthHeader(activeSession.accessToken) },
     }
   );
 
-  if (res.status === 401) throw new SessionExpiredError();
+  if (res.status === 401) {
+    const resolved = await resolveAuthFailure(activeSession);
+    if (!resolved.retry) throw new SessionExpiredError();
+    activeSession = resolved.session;
+    res = await fetchWithRetry(
+      `${activeSession.serverUrl}/Users/${activeSession.userId}/Items?${params.toString()}`,
+      {
+        headers: { Authorization: buildAuthHeader(activeSession.accessToken) },
+      }
+    );
+    if (res.status === 401) throw new SessionExpiredError();
+  }
   if (!res.ok) throw new Error(`Failed to fetch library (HTTP ${res.status})`);
   const data = await res.json();
-  return (data.Items as RawJellyfinItem[]).map((raw) => mapJellyfinItem(raw, session));
+  return (data.Items as RawJellyfinItem[]).map((raw) => mapJellyfinItem(raw, activeSession));
 }
 
 export async function fetchCollections(session: AuthSession): Promise<MediaItem[]> {
@@ -655,17 +888,29 @@ export async function fetchResumeItems(session: AuthSession): Promise<MediaItem[
     Fields: 'Overview,Genres,RunTimeTicks,UserData,ProviderIds',
   });
 
-  const res = await fetchWithRetry(
-    `${session.serverUrl}/Users/${session.userId}/Items/Resume?${params.toString()}`,
+  let activeSession = session;
+  let res = await fetchWithRetry(
+    `${activeSession.serverUrl}/Users/${activeSession.userId}/Items/Resume?${params.toString()}`,
     {
-      headers: { Authorization: buildAuthHeader(session.accessToken) },
+      headers: { Authorization: buildAuthHeader(activeSession.accessToken) },
     }
   );
 
-  if (res.status === 401) throw new SessionExpiredError();
+  if (res.status === 401) {
+    const resolved = await resolveAuthFailure(activeSession);
+    if (!resolved.retry) throw new SessionExpiredError();
+    activeSession = resolved.session;
+    res = await fetchWithRetry(
+      `${activeSession.serverUrl}/Users/${activeSession.userId}/Items/Resume?${params.toString()}`,
+      {
+        headers: { Authorization: buildAuthHeader(activeSession.accessToken) },
+      }
+    );
+    if (res.status === 401) throw new SessionExpiredError();
+  }
   if (!res.ok) return [];
   const data = await res.json();
-  return (data.Items as RawJellyfinItem[]).map((raw) => mapJellyfinItem(raw, session));
+  return (data.Items as RawJellyfinItem[]).map((raw) => mapJellyfinItem(raw, activeSession));
 }
 
 export async function fetchNextUpEpisodes(session: AuthSession): Promise<MediaItem[]> {
@@ -1319,7 +1564,7 @@ async function fetchPlaybackInfoUncached(
   // Explicitly set SubtitleStreamIndex: -1 prevents Jellyfin from auto-burning a default PGS subtitle unless chosen
   playbackBody.SubtitleStreamIndex = needsBurnIn ? options.burnInSubtitleIndex : -1;
 
-  const res = await fetchWithRetry(
+  let res = await fetchWithRetry(
     `${session.serverUrl}/Items/${item.id}/PlaybackInfo?UserId=${session.userId}`,
     {
       method: 'POST',
@@ -1332,7 +1577,24 @@ async function fetchPlaybackInfoUncached(
     { timeoutMs: 18_000, retries: 2 }
   );
 
-  if (res.status === 401) throw new SessionExpiredError();
+  if (res.status === 401) {
+    const resolved = await resolveAuthFailure(session);
+    if (!resolved.retry) throw new SessionExpiredError();
+    session = resolved.session;
+    res = await fetchWithRetry(
+      `${session.serverUrl}/Items/${item.id}/PlaybackInfo?UserId=${session.userId}`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: buildAuthHeader(session.accessToken),
+        },
+        body: JSON.stringify(playbackBody),
+      },
+      { timeoutMs: 18_000, retries: 1 }
+    );
+    if (res.status === 401) throw new SessionExpiredError();
+  }
   if (!res.ok) {
     const isRo = getAppLanguage() === 'ro';
     if (res.status >= 500) {
@@ -1713,7 +1975,7 @@ export async function getCastPlaybackInfo(
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        Authorization: `MediaBrowser Client="QualiadeptCast", Device="Chromecast", DeviceId="${getDeviceId()}-cast", Version="1.0.0", Token="${session.accessToken}"`,
+        Authorization: `MediaBrowser Client="QualiadeptCast", Device="Chromecast", DeviceId="${getDeviceId()}-cast", Version="${APP_VERSION_NAME || '1.0.0'}", Token="${session.accessToken}"`,
       },
       body: JSON.stringify(body),
     }

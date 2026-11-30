@@ -62,6 +62,22 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({ update, onClose }) => 
 
         <p className="mt-3 text-sm leading-relaxed text-zinc-300">{t.updateReadyDesc}</p>
 
+        {update.changelog.length > 0 && (
+          <div className="mt-3.5 rounded-xl border border-white/10 bg-obsidian/70 p-3">
+            <p className="text-[11px] font-bold uppercase tracking-wider text-violet-300">
+              {t.whatsNewInUpdate}
+            </p>
+            <ul className="mt-2 max-h-36 space-y-1.5 overflow-y-auto pr-1 text-xs text-zinc-200">
+              {update.changelog.map((entry, idx) => (
+                <li key={idx} className="flex items-start gap-2 leading-snug">
+                  <span className="mt-1.5 h-1.5 w-1.5 flex-shrink-0 rounded-full bg-emerald-400" />
+                  <span>{entry}</span>
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
+
         {downloadStarted ? (
           <div className="mt-4 rounded-xl border border-emerald-400/30 bg-emerald-500/10 p-3.5 text-xs text-emerald-200">
             <div className="flex items-center gap-2 font-bold">
@@ -84,7 +100,7 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({ update, onClose }) => 
             </p>
           </div>
         ) : (
-          <p className="mt-2 text-xs text-zinc-400">
+          <p className="mt-2.5 text-xs text-zinc-400">
             {lang === 'ro' ? (
               <>
                 Apasă <span className="font-semibold text-zinc-200">{t.updateNow}</span>, deschide fișierul
@@ -117,7 +133,7 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({ update, onClose }) => 
           </button>
         </div>
 
-        <div className="mt-4 text-center">
+        <div className="mt-4 flex flex-wrap items-center justify-center gap-x-4 gap-y-1.5 text-center">
           <a
             href={update.releaseUrl}
             target="_blank"
@@ -127,6 +143,19 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({ update, onClose }) => 
             <span>{t.openReleasePage}</span>
             <ExternalLink className="h-3 w-3" />
           </a>
+          {update.githubApkUrl && update.githubApkUrl !== update.apkUrl && (
+            <button
+              type="button"
+              onClick={() => {
+                openApkDownload(update, true);
+                setDownloadStarted(true);
+              }}
+              className="inline-flex items-center gap-1 text-[11px] font-medium text-zinc-400 hover:text-emerald-300"
+            >
+              <Download className="h-3 w-3" />
+              <span>{t.alternativeMirrorDownload}</span>
+            </button>
+          )}
         </div>
       </div>
     </div>
