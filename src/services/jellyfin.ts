@@ -264,9 +264,6 @@ export function upsertSavedProfile(session: AuthSession): void {
     // Never cache administrator, hidden, or unverified sessions in the 1-tap switcher
     if (session.isAdmin || session.isHidden !== false) {
       persistentSet(SAVED_PROFILES_KEY, JSON.stringify(existing));
-      if (session.isHidden) {
-        clearCachedLibrary(session.userId);
-      }
       return;
     }
     persistentSet(SAVED_PROFILES_KEY, JSON.stringify([session, ...existing]));
@@ -314,43 +311,37 @@ export function removeSavedProfile(userId: string): void {
 
 export function loadSavedSession(): AuthSession | null {
   try {
-    const sessionRaw = sessionStorage.getItem(SESSION_STORAGE_KEY);
-    if (sessionRaw) return JSON.parse(sessionRaw) as AuthSession;
+    const localRaw = persistentGetSync(SESSION_STORAGE_KEY);
+    if (localRaw) return JSON.parse(localRaw) as AuthSession;
+  } catch {
+    // Ignore storage parse errors
+  }
+  try {
+    const legacySessionRaw = sessionStorage.getItem(SESSION_STORAGE_KEY);
+    if (legacySessionRaw) {
+      const parsed = JSON.parse(legacySessionRaw) as AuthSession;
+      persistentSet(SESSION_STORAGE_KEY, legacySessionRaw);
+      sessionStorage.removeItem(SESSION_STORAGE_KEY);
+      return parsed;
+    }
   } catch {
     // Ignore sessionStorage errors
   }
-  try {
-    const localRaw = persistentGetSync(SESSION_STORAGE_KEY);
-    if (!localRaw) return null;
-    return JSON.parse(localRaw) as AuthSession;
-  } catch {
-    return null;
-  }
+  return null;
 }
 
 export function saveSession(session: AuthSession): void {
-  if (session.isHidden) {
-    // Hidden/private accounts live only in sessionStorage so closing the browser tab
-    // or TV app automatically signs them out with zero persistent trace on the device.
-    try {
-      sessionStorage.setItem(SESSION_STORAGE_KEY, JSON.stringify(session));
-    } catch {
-      // Ignore storage errors
-    }
-    persistentRemove(SESSION_STORAGE_KEY);
-    clearCachedLibrary(session.userId);
-  } else {
-    persistentSet(SESSION_STORAGE_KEY, JSON.stringify(session));
-    try {
-      sessionStorage.removeItem(SESSION_STORAGE_KEY);
-    } catch {
-      // Ignore storage errors
-    }
-    if (!session.isDemo) {
-      void requestPersistentBrowserStorage();
-    }
+  // Always persist the active user's session across closing tabs/browsers/PWAs/APKs
+  // until explicit Sign Out (even for hidden/admin accounts), while keeping the 1-tap
+  // "Who's Watching?" switcher vault restricted to non-admin, non-hidden profiles.
+  persistentSet(SESSION_STORAGE_KEY, JSON.stringify(session));
+  try {
+    sessionStorage.removeItem(SESSION_STORAGE_KEY);
+  } catch {
+    // Ignore storage errors
   }
   if (!session.isDemo) {
+    void requestPersistentBrowserStorage();
     upsertSavedProfile(session);
   }
 }
