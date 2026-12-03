@@ -15,6 +15,7 @@ ExecStart=/usr/bin/rclone mount gdrive: /mnt/gdrive \
   --vfs-cache-max-age 48h \
   --vfs-read-chunk-size 8M \
   --vfs-read-chunk-size-limit 256M \
+  --vfs-read-chunk-streams 4 \
   --vfs-read-ahead 128M \
   --vfs-fast-fingerprint \
   --dir-cache-time 24h \

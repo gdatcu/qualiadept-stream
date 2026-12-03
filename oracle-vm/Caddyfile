@@ -32,6 +32,7 @@ media.qualiadept.eu {
 	}
 
 	reverse_proxy jellyfin:8096 {
+		flush_interval -1
 		lb_try_duration 8s
 		lb_try_interval 500ms
 	}

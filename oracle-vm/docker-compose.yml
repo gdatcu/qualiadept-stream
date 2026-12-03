@@ -49,6 +49,7 @@ services:
     ports:
       - "80:80"
       - "443:443"
+      - "443:443/udp"
     volumes:
       - /opt/streaming/Caddyfile:/etc/caddy/Caddyfile:ro
       - /opt/streaming/caddy/data:/data

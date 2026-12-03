@@ -58,11 +58,36 @@ fi
 EOF
 sudo chmod +x /usr/local/bin/jellyfin-watchdog.sh
 
-echo "==> 3. Installing hardened rclone services (70G Jellyfin + 40G A Fost Odata)"
+echo "==> 3. Ensuring modern rclone (for parallel --vfs-read-chunk-streams) & installing rclone services"
+if ! rclone mount --help 2>&1 | grep -q -- '--vfs-read-chunk-streams'; then
+  echo "   Upgrading rclone to latest stable for parallel Google Drive chunk streaming..."
+  sudo apt-get update -qq >/dev/null 2>&1 || true
+  sudo apt-get install -y -qq unzip >/dev/null 2>&1 || true
+  curl -fsSL https://rclone.org/install.sh | sudo bash || true
+fi
+
 curl -fsSL https://raw.githubusercontent.com/gdatcu/qualiadept-stream/main/oracle-vm/rclone-gdrive.service \
   | sudo tee /etc/systemd/system/rclone-gdrive.service >/dev/null
 curl -fsSL https://raw.githubusercontent.com/gdatcu/qualiadept-stream/main/oracle-vm/rclone-afostodata.service \
   | sudo tee /etc/systemd/system/rclone-afostodata.service >/dev/null
+
+if rclone mount --help 2>&1 | grep -q -- '--vfs-read-chunk-streams'; then
+  # Also enable parallel chunk streaming on encrypted /mnt/vault and /mnt/media-enc mounts if present
+  for unit in /etc/systemd/system/rclone-vault.service /etc/systemd/system/rclone-media-enc.service; do
+    if [ -f "$unit" ] && ! grep -q -- '--vfs-read-chunk-streams' "$unit"; then
+      if grep -q -- '--vfs-read-chunk-size-limit' "$unit"; then
+        sudo sed -i '/--vfs-read-chunk-size-limit/a \  --vfs-read-chunk-streams 4 \\' "$unit"
+      elif grep -q -- '--vfs-read-chunk-size' "$unit"; then
+        sudo sed -i '/--vfs-read-chunk-size/a \  --vfs-read-chunk-streams 4 \\' "$unit"
+      fi
+    fi
+  done
+else
+  echo "   rclone --vfs-read-chunk-streams not supported by installed binary; keeping safe legacy mount flags"
+  for unit in /etc/systemd/system/rclone-gdrive.service /etc/systemd/system/rclone-afostodata.service; do
+    sudo sed -i '/--vfs-read-chunk-streams/d' "$unit"
+  done
+fi
 
 echo "==> 4. Installing A Fost Odata indexer & systemd timer"
 sudo mkdir -p /mnt/gdrive /mnt/afostodata /mnt/media-enc /mnt/vault /opt/streaming/afostodata/by-id
@@ -75,25 +100,91 @@ curl -fsSL https://raw.githubusercontent.com/gdatcu/qualiadept-stream/main/oracl
 curl -fsSL https://raw.githubusercontent.com/gdatcu/qualiadept-stream/main/oracle-vm/afostodata-index.timer \
   | sudo tee /etc/systemd/system/afostodata-index.timer >/dev/null
 
-echo "==> 5. Installing hardened Caddyfile & docker-compose.yml (127.0.0.1:8096 + 6 GB RAM tmpfs + CORS error recovery)"
+echo "==> 5. Installing hardened Caddyfile & docker-compose.yml (HTTP/3 QUIC UDP 443 + unbuffered flush_interval -1 + 6 GB RAM tmpfs)"
 sudo mkdir -p /opt/streaming
 curl -fsSL https://raw.githubusercontent.com/gdatcu/qualiadept-stream/main/oracle-vm/Caddyfile \
   | sudo tee /opt/streaming/Caddyfile >/dev/null
 curl -fsSL https://raw.githubusercontent.com/gdatcu/qualiadept-stream/main/oracle-vm/docker-compose.yml \
   | sudo tee /opt/streaming/docker-compose.yml >/dev/null
 
-echo "==> 6. Clearing any leftover SSD transcode segments"
+# Allow UDP 443 in host iptables for HTTP/3 (QUIC) over mobile 4G/5G networks
+if command -v iptables >/dev/null 2>&1; then
+  sudo iptables -C INPUT -p udp --dport 443 -j ACCEPT 2>/dev/null \
+    || sudo iptables -I INPUT 1 -p udp --dport 443 -j ACCEPT || true
+fi
+if command -v netfilter-persistent >/dev/null 2>&1; then
+  sudo netfilter-persistent save >/dev/null 2>&1 || true
+fi
+
+echo "==> 6. Tuning Jellyfin ARM64 transcoding (superfast + throttling) & disabling heavy cloud thumbnail extraction"
+sudo docker stop jellyfin >/dev/null 2>&1 || true
 sudo rm -rf /opt/streaming/jellyfin/cache/transcodes/* || true
+
+sudo python3 - <<'PY' || true
+import glob
+import os
+import shutil
+import xml.etree.ElementTree as ET
+
+def set_xml_tag(root, tag, value):
+    el = root.find(tag)
+    if el is None:
+        el = ET.SubElement(root, tag)
+    if el.text != value:
+        el.text = value
+        return True
+    return False
+
+enc_candidates = [
+    "/opt/streaming/jellyfin/config/config/encoding.xml",
+    "/opt/streaming/jellyfin/config/encoding.xml",
+]
+for enc_path in enc_candidates:
+    if os.path.isfile(enc_path):
+        if not os.path.isfile(enc_path + ".bak"):
+            shutil.copy2(enc_path, enc_path + ".bak")
+        tree = ET.parse(enc_path)
+        root = tree.getroot()
+        changed = False
+        changed |= set_xml_tag(root, "EnableThrottling", "true")
+        changed |= set_xml_tag(root, "ThrottleDelaySeconds", "120")
+        changed |= set_xml_tag(root, "H264Preset", "superfast")
+        changed |= set_xml_tag(root, "EncodingThreadCount", "-1")
+        if changed:
+            ET.indent(tree, space="  ")
+            tree.write(enc_path, encoding="utf-8", xml_declaration=True)
+            print(f"   Updated {enc_path}")
+
+for opt_path in glob.glob("/opt/streaming/jellyfin/config/root/default/*/options.xml"):
+    if not os.path.isfile(opt_path):
+        continue
+    if not os.path.isfile(opt_path + ".bak"):
+        shutil.copy2(opt_path, opt_path + ".bak")
+    tree = ET.parse(opt_path)
+    root = tree.getroot()
+    changed = False
+    for tag in (
+        "EnableChapterImageExtraction",
+        "ExtractChapterImagesDuringLibraryScan",
+        "EnableTrickplayImageExtraction",
+        "ExtractTrickplayImagesDuringLibraryScan",
+    ):
+        changed |= set_xml_tag(root, tag, "false")
+    if changed:
+        ET.indent(tree, space="  ")
+        tree.write(opt_path, encoding="utf-8", xml_declaration=True)
+        print(f"   Updated {opt_path}")
+PY
 
 echo "==> 7. Reloading rclone mounts, building A Fost Odata index & restarting Jellyfin/Caddy"
 sudo systemctl daemon-reload
 sudo systemctl enable --now rclone-gdrive rclone-afostodata afostodata-index.timer
-if ! mountpoint -q /mnt/gdrive; then
-  sudo systemctl restart rclone-gdrive
-fi
-if ! mountpoint -q /mnt/afostodata; then
-  sudo systemctl restart rclone-afostodata
-fi
+sudo systemctl restart rclone-gdrive rclone-afostodata || true
+for extra_svc in rclone-vault rclone-media-enc; do
+  if systemctl list-unit-files "${extra_svc}.service" >/dev/null 2>&1 && systemctl is-enabled "${extra_svc}" >/dev/null 2>&1; then
+    sudo systemctl restart "${extra_svc}" || true
+  fi
+done
 sleep 2
 if [ ! -s /opt/streaming/afostodata/manifest.json ]; then
   sudo /usr/local/bin/sync-afostodata-index.sh || true

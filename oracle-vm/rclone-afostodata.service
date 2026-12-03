@@ -20,6 +20,7 @@ ExecStart=/usr/bin/rclone mount $RCLONE_SOURCE /mnt/afostodata \
   --vfs-cache-max-age 168h \
   --vfs-read-chunk-size 4M \
   --vfs-read-chunk-size-limit 64M \
+  --vfs-read-chunk-streams 4 \
   --vfs-read-ahead 64M \
   --vfs-fast-fingerprint \
   --dir-cache-time 24h \
