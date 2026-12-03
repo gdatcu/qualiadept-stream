@@ -1328,20 +1328,38 @@ export async function fetchNextEpisode(
       userId: session.userId,
       Fields: 'Overview,RunTimeTicks,UserData',
     });
-    const res = await fetch(
+    const res = await fetchWithRetry(
       `${session.serverUrl}/Shows/${currentItem.seriesId}/Episodes?${params.toString()}`,
       {
         headers: { Authorization: buildAuthHeader(session.accessToken) },
-      }
+      },
+      { timeoutMs: 12_000, retries: 1 }
     );
     if (!res.ok) return null;
     const data = await res.json();
-    const episodes = (data.Items as RawJellyfinItem[]).map((raw) =>
+    const allEpisodes = (data.Items as RawJellyfinItem[]).map((raw) =>
       mapJellyfinItem(raw, session)
     );
+    // Exclude Season 0 ("Specials") unless the user is actively watching a Special
+    const watchingSpecials = currentItem.seasonNumber === 0;
+    const episodes = watchingSpecials
+      ? allEpisodes
+      : allEpisodes.filter((ep) => ep.id === currentItem.id || ep.seasonNumber !== 0);
+
     const idx = episodes.findIndex((e) => e.id === currentItem.id);
-    if (idx >= 0 && idx + 1 < episodes.length) {
-      return episodes[idx + 1];
+    if (idx < 0) return null;
+
+    // Advance to the next distinct episode (skipping duplicate multi-version files of the exact same SxEx)
+    for (let nextIdx = idx + 1; nextIdx < episodes.length; nextIdx++) {
+      const candidate = episodes[nextIdx];
+      const isDuplicateSameEpisode =
+        currentItem.seasonNumber != null &&
+        currentItem.episodeNumber != null &&
+        candidate.seasonNumber === currentItem.seasonNumber &&
+        candidate.episodeNumber === currentItem.episodeNumber;
+      if (!isDuplicateSameEpisode) {
+        return candidate;
+      }
     }
     return null;
   } catch {
@@ -1357,6 +1375,8 @@ export interface PlaybackOptions {
   bypassCache?: boolean;
   /** Force HLS transcoding/remuxing even if source could Direct Play (used when Direct Play stalls on mobile) */
   forceHls?: boolean;
+  /** Disable DirectStream (-c:v copy) and force clean H.264 video transcoding with forced IDR keyframes */
+  forceTranscode?: boolean;
   /** Fall back from HEVC fMP4 to H264 MPEG-TS if the device's MSE pipeline rejects fMP4 HEVC */
   disableHevcFmp4?: boolean;
 }
@@ -1370,12 +1390,122 @@ const PREFETCH_TTL_MS = 45_000;
 const playbackPrefetchCache = new Map<string, PrefetchEntry>();
 const playbackInFlight = new Map<string, Promise<PlaybackInfo>>();
 
+const COMPAT_TRANSCODE_KEY = 'qualiadept_compat_transcode_v1';
+const COMPAT_TRANSCODE_TTL_MS = 14 * 24 * 60 * 60 * 1000;
+const compatTranscodeMemory = new Map<string, number>();
+const warmedDirectPlayUrls = new Set<string>();
+
+function readCompatTranscodeStore(): Record<string, number> {
+  try {
+    const raw = localStorage.getItem(COMPAT_TRANSCODE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as Record<string, number>;
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+export function shouldPreferCleanTranscode(itemId: string): boolean {
+  const now = Date.now();
+  const memTs = compatTranscodeMemory.get(itemId);
+  if (memTs && now - memTs < COMPAT_TRANSCODE_TTL_MS) {
+    return true;
+  }
+  const store = readCompatTranscodeStore();
+  const ts = store[itemId];
+  if (typeof ts === 'number' && now - ts < COMPAT_TRANSCODE_TTL_MS) {
+    compatTranscodeMemory.set(itemId, ts);
+    return true;
+  }
+  return false;
+}
+
+export function markItemNeedsCleanTranscode(itemId: string, persistToDisk = true): void {
+  const now = Date.now();
+  compatTranscodeMemory.set(itemId, now);
+  if (!persistToDisk) return;
+  try {
+    const store = readCompatTranscodeStore();
+    store[itemId] = now;
+    const entries = Object.entries(store)
+      .filter(([, ts]) => typeof ts === 'number' && now - ts < COMPAT_TRANSCODE_TTL_MS)
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 200);
+    localStorage.setItem(COMPAT_TRANSCODE_KEY, JSON.stringify(Object.fromEntries(entries)));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+export function clearItemCleanTranscode(itemId: string): void {
+  compatTranscodeMemory.delete(itemId);
+  try {
+    const store = readCompatTranscodeStore();
+    if (itemId in store) {
+      delete store[itemId];
+      localStorage.setItem(COMPAT_TRANSCODE_KEY, JSON.stringify(store));
+    }
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+/**
+ * Warms Google Drive rclone VFS SSD cache for Direct Play streams:
+ * 1) First 256 KB (TCP/TLS + ftyp + faststart moov atom)
+ * 2) Final 768 KB for MP4/M4V/MOV files > 1 MB (caches trailing moov atom on non-faststart MP4s
+ *    so mobile Chrome never stalls on sequential 0 -> EOF -> offset Google Drive roundtrips!)
+ */
+function warmDirectPlayRanges(info: PlaybackInfo): void {
+  if (info.isHls || !info.streamUrl) return;
+  if (warmedDirectPlayUrls.has(info.streamUrl)) return;
+  if (warmedDirectPlayUrls.size >= 150) {
+    const oldest = warmedDirectPlayUrls.values().next().value;
+    if (oldest) warmedDirectPlayUrls.delete(oldest);
+  }
+  warmedDirectPlayUrls.add(info.streamUrl);
+
+  const headEnd =
+    info.sourceSizeBytes && info.sourceSizeBytes > 0
+      ? Math.min(262_143, info.sourceSizeBytes - 1)
+      : 262_143;
+  fetch(info.streamUrl, {
+    headers: { Range: `bytes=0-${headEnd}` },
+  }).catch(() => {});
+
+  const cont = (info.container || '').toUpperCase();
+  const isMp4Family = cont === 'MP4' || cont === 'M4V' || cont === 'MOV';
+  if (isMp4Family && info.sourceSizeBytes && info.sourceSizeBytes > 1_048_576) {
+    const tailStart = Math.max(262_144, info.sourceSizeBytes - 786_432);
+    const tailEnd = info.sourceSizeBytes - 1;
+    fetch(info.streamUrl, {
+      headers: { Range: `bytes=${tailStart}-${tailEnd}` },
+    }).catch(() => {});
+  }
+}
+
+function withCompatPlaybackOptions(
+  itemId: string,
+  options: PlaybackOptions
+): PlaybackOptions {
+  if (!options.forceTranscode && shouldPreferCleanTranscode(itemId)) {
+    return {
+      ...options,
+      forceHls: true,
+      forceTranscode: true,
+      disableHevcFmp4: true,
+    };
+  }
+  return options;
+}
+
 function buildPlaybackCacheKey(
   itemId: string,
   quality: QualityPreset,
   options: PlaybackOptions
 ): string {
-  return `${itemId}:${quality}:${options.audioStreamIndex ?? 'def'}:${options.burnInSubtitleIndex ?? 'none'}:${options.forceHls ? 'hls' : 'any'}:${options.disableHevcFmp4 ? 'nohevc' : 'hevc'}`;
+  return `${itemId}:${quality}:${options.audioStreamIndex ?? 'def'}:${options.burnInSubtitleIndex ?? 'none'}:${options.forceHls ? 'hls' : 'any'}:${options.forceTranscode ? 'x264' : 'copy'}:${options.disableHevcFmp4 ? 'nohevc' : 'hevc'}`;
 }
 
 interface RawMediaStream {
@@ -1472,16 +1602,19 @@ async function fetchPlaybackInfoUncached(
   const preset = QUALITY_OPTIONS.find((q) => q.id === quality) || QUALITY_OPTIONS[0];
   const needsBurnIn = options.burnInSubtitleIndex !== undefined && options.burnInSubtitleIndex !== null;
   const hasExplicitAudio = options.audioStreamIndex !== undefined && options.audioStreamIndex !== null;
-  // Original ('auto') allows up to 120 Mbps so Blu-ray / 4K UHD streams are never bitrate-throttled
-  const maxBitrate = preset.videoBitrate ?? 120_000_000;
-  const allowDirectPlay = !needsBurnIn && !hasExplicitAudio && !options.forceHls;
-  // Keep DirectStream (-c:v copy lossless video remux) enabled whenever not burning bitmap subtitles,
-  // even when remuxing MKVs, converting DD+ 5.1 audio to AAC, or switching audio tracks!
-  const allowDirectStream = !needsBurnIn;
+  const forceVideoTranscode = Boolean(options.forceTranscode);
+  // Original ('auto') allows up to 120 Mbps for DirectPlay/DirectStream; when forcing clean CPU transcode, cap at 16 Mbps
+  const maxBitrate = preset.videoBitrate ?? (forceVideoTranscode ? 16_000_000 : 120_000_000);
+  const allowDirectPlay = !needsBurnIn && !hasExplicitAudio && !options.forceHls && !forceVideoTranscode;
+  // Keep DirectStream (-c:v copy lossless video remux) enabled for MKVs unless burning bitmap subtitles or
+  // explicitly recovering from a DirectStream remux / keyframe-alignment error (fragParsingError).
+  const allowDirectStream = !needsBurnIn && !forceVideoTranscode;
 
   const cachedCodec = itemDetailsCache.get(`${session.userId}:${item.id}`)?.details.videoCodec;
   const useHevcFmp4 =
     !options.disableHevcFmp4 &&
+    !options.forceHls &&
+    !forceVideoTranscode &&
     !needsBurnIn &&
     quality === 'auto' &&
     canMsePlayHevc() &&
@@ -1493,7 +1626,7 @@ async function fetchPlaybackInfoUncached(
     EnableDirectStream: allowDirectStream,
     EnableTranscoding: true,
     AllowVideoStreamCopy: allowDirectStream,
-    AllowAudioStreamCopy: true,
+    AllowAudioStreamCopy: !forceVideoTranscode,
     DeviceProfile: {
       MaxStreamingBitrate: maxBitrate,
       DirectPlayProfiles: allowDirectPlay
@@ -1531,8 +1664,8 @@ async function fetchPlaybackInfoUncached(
           Protocol: 'hls',
           Context: 'Streaming',
           MaxAudioChannels: '2',
-          // Keep segments keyframe-aligned (BreakOnNonKeyFrames: false) so MSE never stalls waiting for an IDR frame
-          SegmentLength: 4,
+          // 6s segments match Jellyfin's native HLS grid so 5-6s GOP remuxes never emit 0-keyframe empty segments
+          SegmentLength: 6,
           MinSegments: 1,
           BreakOnNonKeyFrames: false,
         },
@@ -1614,11 +1747,32 @@ async function fetchPlaybackInfoUncached(
   const streams: RawMediaStream[] = source.MediaStreams || [];
   const videoStream = streams.find((s) => s.Type === 'Video');
   const detectedCodecLower = (videoStream?.Codec || '').toLowerCase();
+  const detectedContainerLower = String(source.Container || '').toLowerCase();
+
+  // If DirectPlay on an MP4/MOV/M4V already failed/stalled (options.forceHls === true), do NOT attempt
+  // lossless -c:v copy HLS remux on it: Jellyfin does not extract KeyframeData for MP4 containers, so
+  // mid-file resume/seek in DirectStream produces empty/misaligned TS segments -> fragParsingError!
+  // Renegotiate once with forceTranscode: true so FFmpeg outputs clean IDR-aligned H.264 segments.
+  if (
+    options.forceHls &&
+    !forceVideoTranscode &&
+    ['mp4', 'm4v', 'mov'].includes(detectedContainerLower)
+  ) {
+    return fetchPlaybackInfoUncached(
+      session,
+      item,
+      quality,
+      { ...options, forceTranscode: true, disableHevcFmp4: true },
+      false
+    );
+  }
 
   // If playing in Original ('auto') and we discover an uncached HEVC/H.265 MKV on an HEVC-capable TV/browser,
   // transparently renegotiate once with fMP4 (h264,hevc) so Jellyfin performs lossless -c:v copy instead of CPU transcoding!
   if (
     !options.disableHevcFmp4 &&
+    !options.forceHls &&
+    !forceVideoTranscode &&
     !useHevcFmp4 &&
     !forceHevcFmp4 &&
     !needsBurnIn &&
@@ -1692,6 +1846,8 @@ async function fetchPlaybackInfoUncached(
     streams.find((s) => s.Type === 'Audio');
   const sourceBitrate: number | undefined =
     typeof source.Bitrate === 'number' ? source.Bitrate : videoStream?.BitRate;
+  const sourceSizeBytes: number | undefined =
+    typeof source.Size === 'number' && source.Size > 0 ? source.Size : undefined;
   const sourceWidth: number | undefined = videoStream?.Width;
   const sourceHeight: number | undefined = videoStream?.Height;
   const videoCodec: string | undefined = videoStream?.Codec?.toUpperCase();
@@ -1713,7 +1869,7 @@ async function fetchPlaybackInfoUncached(
     !isNonDefaultAudio &&
     fitsSelectedQuality &&
     source.SupportsDirectPlay &&
-    ['mp4', 'm4v', 'mov', 'webm'].includes((source.Container || '').toLowerCase());
+    ['mp4', 'm4v', 'mov', 'webm'].includes(detectedContainerLower);
 
   if (canDirectPlay) {
     return {
@@ -1727,6 +1883,7 @@ async function fetchPlaybackInfoUncached(
       defaultAudioIndex,
       subtitles,
       sourceBitrate,
+      sourceSizeBytes,
       sourceWidth,
       sourceHeight,
       videoCodec,
@@ -1751,6 +1908,13 @@ async function fetchPlaybackInfoUncached(
     if (effectiveAudioIndex !== null && (hasExplicitAudio || !parsed.searchParams.has('AudioStreamIndex'))) {
       parsed.searchParams.set('AudioStreamIndex', String(effectiveAudioIndex));
     }
+    if (forceVideoTranscode) {
+      parsed.searchParams.set('AllowVideoStreamCopy', 'false');
+      parsed.searchParams.set('AllowAudioStreamCopy', 'false');
+      parsed.searchParams.set('VideoCodec', 'h264');
+      parsed.searchParams.set('AudioCodec', 'aac');
+      parsed.searchParams.set('SegmentContainer', 'ts');
+    }
     if (needsBurnIn) {
       parsed.searchParams.set('SubtitleStreamIndex', String(options.burnInSubtitleIndex));
       parsed.searchParams.set('SubtitleMethod', 'Encode');
@@ -1761,7 +1925,7 @@ async function fetchPlaybackInfoUncached(
     hlsUrl = parsed.toString();
   } else {
     const audioBitrate = quality === 'auto' || quality === '1080p' ? 256_000 : 192_000;
-    const videoBitrate = Math.max(400_000, (preset.videoBitrate ?? 40_000_000) - audioBitrate);
+    const videoBitrate = Math.max(400_000, (preset.videoBitrate ?? 16_000_000) - audioBitrate);
     const hlsParams = new URLSearchParams({
       MediaSourceId: mediaSourceId,
       PlaySessionId: playSessionId,
@@ -1771,12 +1935,16 @@ async function fetchPlaybackInfoUncached(
       VideoBitrate: String(videoBitrate),
       TranscodingMaxAudioChannels: '2',
       SegmentContainer: 'ts',
-      SegmentLength: '4',
+      SegmentLength: '6',
       MinSegments: '1',
       BreakOnNonKeyFrames: 'false',
       DeviceId: getDeviceId(),
       api_key: session.accessToken,
     });
+    if (forceVideoTranscode) {
+      hlsParams.set('AllowVideoStreamCopy', 'false');
+      hlsParams.set('AllowAudioStreamCopy', 'false');
+    }
     if (preset.maxWidth) {
       hlsParams.set('MaxWidth', String(preset.maxWidth));
     }
@@ -1791,6 +1959,7 @@ async function fetchPlaybackInfoUncached(
   }
 
   const isVideoTranscoded =
+    forceVideoTranscode ||
     needsBurnIn ||
     !fitsSelectedQuality ||
     !source.TranscodingUrl ||
@@ -1808,6 +1977,7 @@ async function fetchPlaybackInfoUncached(
     defaultAudioIndex,
     subtitles,
     sourceBitrate,
+    sourceSizeBytes,
     sourceWidth,
     sourceHeight,
     videoCodec,
@@ -1820,8 +1990,8 @@ async function fetchPlaybackInfoUncached(
 
 /**
  * Warms Jellyfin PlaybackInfo in the background (while user views DetailModal or nears end of an episode)
- * so tapping Play starts with 0ms PlaybackInfo wait. For Direct Play MP4s, also warms the first 128 KB
- * (moov atom + Google Drive rclone VFS cache) without starting any server transcoding job.
+ * so tapping Play starts with 0ms PlaybackInfo wait. For Direct Play MP4s, also warms both the first 256 KB
+ * and final 768 KB (trailing moov atom on non-faststart MP4s) in Google Drive rclone's VFS SSD cache.
  */
 export function prefetchPlaybackInfo(
   session: AuthSession,
@@ -1829,20 +1999,16 @@ export function prefetchPlaybackInfo(
   quality: QualityPreset = 'auto'
 ): void {
   if (session.isDemo || item.type === 'Series') return;
-  const key = buildPlaybackCacheKey(item.id, quality, {});
+  const effectiveOptions = withCompatPlaybackOptions(item.id, {});
+  const key = buildPlaybackCacheKey(item.id, quality, effectiveOptions);
   const cached = playbackPrefetchCache.get(key);
   if (cached && Date.now() - cached.ts < PREFETCH_TTL_MS) return;
   if (playbackInFlight.has(key)) return;
 
-  const promise = fetchPlaybackInfoUncached(session, item, quality, {})
+  const promise = fetchPlaybackInfoUncached(session, item, quality, effectiveOptions)
     .then((info) => {
       playbackPrefetchCache.set(key, { info, ts: Date.now() });
-      if (!info.isHls) {
-        // Warm TCP/TLS + Google Drive rclone SSD cache with first 128 KB header range
-        fetch(info.streamUrl, {
-          headers: { Range: 'bytes=0-131071' },
-        }).catch(() => {});
-      }
+      warmDirectPlayRanges(info);
       // Only pre-warm standalone external (.srt/.vtt) subtitles in background; never kick off
       // full-file MKV FFmpeg subtitle demuxing on Google Drive before video playback starts!
       const activeAudio =
@@ -1873,23 +2039,28 @@ export async function getPlaybackInfo(
   quality: QualityPreset = 'auto',
   options: PlaybackOptions = {}
 ): Promise<PlaybackInfo> {
-  const key = buildPlaybackCacheKey(item.id, quality, options);
+  const effectiveOptions = withCompatPlaybackOptions(item.id, options);
+  const key = buildPlaybackCacheKey(item.id, quality, effectiveOptions);
 
-  if (!options.bypassCache) {
+  if (!effectiveOptions.bypassCache) {
     const cached = playbackPrefetchCache.get(key);
     if (cached && Date.now() - cached.ts < PREFETCH_TTL_MS) {
       playbackPrefetchCache.delete(key);
+      warmDirectPlayRanges(cached.info);
       return cached.info;
     }
     const inFlight = playbackInFlight.get(key);
     if (inFlight) {
       const info = await inFlight;
       playbackPrefetchCache.delete(key);
+      warmDirectPlayRanges(info);
       return info;
     }
   }
 
-  return fetchPlaybackInfoUncached(session, item, quality, options);
+  const info = await fetchPlaybackInfoUncached(session, item, quality, effectiveOptions);
+  warmDirectPlayRanges(info);
+  return info;
 }
 
 /**
