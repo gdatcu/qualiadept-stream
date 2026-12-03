@@ -59,11 +59,24 @@ EOF
 sudo chmod +x /usr/local/bin/jellyfin-watchdog.sh
 
 echo "==> 3. Ensuring modern rclone (for parallel --vfs-read-chunk-streams) & installing rclone services"
-if ! /usr/bin/rclone version --vfs-read-chunk-streams 4 >/dev/null 2>&1; then
+ACTIVE_RCLONE="$(command -v rclone || echo /usr/bin/rclone)"
+if [ "$ACTIVE_RCLONE" != "/usr/bin/rclone" ] && [ -x "$ACTIVE_RCLONE" ]; then
+  sudo cp -f "$ACTIVE_RCLONE" /usr/bin/rclone
+  sudo chmod 755 /usr/bin/rclone
+fi
+
+MOUNT_HELP="$(/usr/bin/rclone mount --help 2>&1 || true)"
+if [[ "$MOUNT_HELP" != *"--vfs-read-chunk-streams"* ]]; then
   echo "   Upgrading rclone to latest stable for parallel Google Drive chunk streaming..."
   sudo apt-get update -qq >/dev/null 2>&1 || true
   sudo apt-get install -y -qq unzip >/dev/null 2>&1 || true
   curl -fsSL https://rclone.org/install.sh | sudo bash || true
+  ACTIVE_RCLONE="$(command -v rclone || echo /usr/bin/rclone)"
+  if [ "$ACTIVE_RCLONE" != "/usr/bin/rclone" ] && [ -x "$ACTIVE_RCLONE" ]; then
+    sudo cp -f "$ACTIVE_RCLONE" /usr/bin/rclone
+    sudo chmod 755 /usr/bin/rclone
+  fi
+  MOUNT_HELP="$(/usr/bin/rclone mount --help 2>&1 || true)"
 fi
 
 CACHE_BUST="$(date +%s)"
@@ -72,8 +85,9 @@ curl -fsSL "https://raw.githubusercontent.com/gdatcu/qualiadept-stream/main/orac
 curl -fsSL "https://raw.githubusercontent.com/gdatcu/qualiadept-stream/main/oracle-vm/rclone-afostodata.service?cb=${CACHE_BUST}" \
   | sudo tee /etc/systemd/system/rclone-afostodata.service >/dev/null
 
-if /usr/bin/rclone version --vfs-read-chunk-streams 4 >/dev/null 2>&1; then
-  echo "   Enabled --vfs-read-chunk-streams 4 on rclone mounts!"
+if [[ "$MOUNT_HELP" == *"--vfs-read-chunk-streams"* ]]; then
+  RCLONE_VER="$(/usr/bin/rclone --version 2>/dev/null || true)"
+  echo "   Enabled --vfs-read-chunk-streams 4 on ${RCLONE_VER%%$'\n'*}!"
   # Also enable parallel chunk streaming on encrypted /mnt/vault and /mnt/media-enc mounts if present
   for unit in /etc/systemd/system/rclone-vault.service /etc/systemd/system/rclone-media-enc.service; do
     if [ -f "$unit" ] && ! grep -q -- '--vfs-read-chunk-streams' "$unit"; then
