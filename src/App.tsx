@@ -1,4 +1,5 @@
 import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { App as CapApp } from '@capacitor/app';
 import { Check, Folder, Search, Star, X } from 'lucide-react';
 import { BrowseFilterBar, type SortOption } from './components/BrowseFilterBar';
 import { DetailModal } from './components/DetailModal';
@@ -474,44 +475,102 @@ const AppContent: React.FC<AppContentProps> = ({
     };
   }, [loadLibrary, handleSessionExpired, setSession]);
 
-  // Samsung Android / Mobile Back button navigation guard (works in Chrome, PWA & Capacitor APK):
-  // Navigates back through Update -> Profile Switch -> Player -> Detail -> Search -> Tabs -> Home, then asks for double-Back to exit.
+  // Logical navigation depth across all stacked in-app views/modals (0 = Home screen).
+  const navDepth =
+    (activeTab !== 'home' ? 1 : 0) +
+    (selectedGenre ? 1 : 0) +
+    (searchQuery.trim() || tvSearchOpen ? 1 : 0) +
+    (selectedItem ? 1 : 0) +
+    (playingItem ? 1 : 0) +
+    (switchingProfile ? 1 : 0) +
+    (availableUpdate ? 1 : 0);
+  const navDepthRef = useRef(navDepth);
+  navDepthRef.current = navDepth;
+
+  // Track user-activated browser history entries pushed by the web/PWA app.
+  const historyDepthRef = useRef(0);
+  const homeGuardArmedRef = useRef(false);
+  const suppressPopStateRef = useRef(0);
+
+  const hasUserActivation = () => {
+    try {
+      const ua = (navigator as Navigator & { userActivation?: { isActive: boolean } }).userActivation;
+      return ua ? ua.isActive : true;
+    } catch {
+      return true;
+    }
+  };
+
+  const syncWebHistoryToDepth = useCallback((targetDepth: number) => {
+    if (isCapacitorNativeApp() || isTizenTv()) return;
+    try {
+      // Only push new history entries while Chromium/browser user activation is active,
+      // otherwise Chrome's History Manipulation Intervention marks them skippable and exits the app!
+      if (targetDepth > historyDepthRef.current) {
+        if (!hasUserActivation()) return;
+        if (!homeGuardArmedRef.current) {
+          window.history.pushState({ qsApp: true, depth: 0, guard: true }, '', window.location.href);
+          homeGuardArmedRef.current = true;
+        }
+        while (historyDepthRef.current < targetDepth) {
+          const next = historyDepthRef.current + 1;
+          window.history.pushState({ qsApp: true, depth: next }, '', window.location.href);
+          historyDepthRef.current = next;
+        }
+      } else if (targetDepth < historyDepthRef.current) {
+        const delta = historyDepthRef.current - targetDepth;
+        historyDepthRef.current = targetDepth;
+        suppressPopStateRef.current += 1;
+        window.history.go(-delta);
+      }
+    } catch {
+      // Ignore history restrictions
+    }
+  }, []);
+
+  // Keep browser history stack synced as the user opens/closes tabs, search, details, player, etc.
   useEffect(() => {
-    const armBackGuard = () => {
+    syncWebHistoryToDepth(navDepth);
+  }, [navDepth, syncWebHistoryToDepth]);
+
+  // Unified Back button handler for Web/PWA (browser Back), Android APK (Capacitor backButton),
+  // and Samsung Smart TV (Escape/Return):
+  // Navigates back through Update -> Profile Switch -> Player -> Detail -> Search -> Genre -> Tabs -> Home,
+  // then asks for double-Back to exit.
+  useEffect(() => {
+    const isNativeAndroid = isCapacitorNativeApp();
+    const isTizen = isTizenTv();
+
+    const armWebHomeGuardOnGesture = () => {
+      if (isNativeAndroid || isTizen) return;
       try {
-        if (!window.history.state?.qsGuard) {
-          window.history.pushState({ qsGuard: true }, '', window.location.href);
+        if (!homeGuardArmedRef.current && historyDepthRef.current === 0) {
+          window.history.pushState({ qsApp: true, depth: 0, guard: true }, '', window.location.href);
+          homeGuardArmedRef.current = true;
+        }
+        if (navDepthRef.current > historyDepthRef.current) {
+          syncWebHistoryToDepth(navDepthRef.current);
         }
       } catch {
         // Ignore history restrictions
       }
     };
 
-    armBackGuard();
-    // Re-arm on user gestures so Chrome Android's History Manipulation Intervention always honors the guard
-    const onUserGesture = () => armBackGuard();
-    window.addEventListener('pointerdown', onUserGesture, { passive: true });
-    window.addEventListener('keydown', onUserGesture, { passive: true });
-
-    const handleBackStep = (fromTizenKey = false) => {
+    const handleBackStep = (source: 'popstate' | 'capacitor' | 'key') => {
       if (availableUpdateRef.current) {
         setAvailableUpdate(null);
-        if (!fromTizenKey) armBackGuard();
         return;
       }
       if (switchingProfileRef.current) {
         setSwitchingProfile(false);
-        if (!fromTizenKey) armBackGuard();
         return;
       }
       if (playingItemRef.current) {
         closePlayer();
-        if (!fromTizenKey) armBackGuard();
         return;
       }
       if (selectedItemRef.current) {
         setSelectedItem(null);
-        if (!fromTizenKey) armBackGuard();
         return;
       }
       if (tvSearchOpenRef.current) {
@@ -519,37 +578,34 @@ const AppContent: React.FC<AppContentProps> = ({
         setSearchQuery('');
         setSelectedSearchPerson(null);
         setSelectedSearchPersonItems([]);
-        if (!fromTizenKey) armBackGuard();
         return;
       }
       if (searchQueryRef.current.trim()) {
         setSearchQuery('');
-        if (!fromTizenKey) armBackGuard();
         return;
       }
       if (selectedGenreRef.current) {
         setSelectedGenre(null);
-        if (!fromTizenKey) armBackGuard();
         return;
       }
       if (activeTabRef.current !== 'home') {
         setActiveTab('home');
-        if (!fromTizenKey) armBackGuard();
         return;
       }
 
       const now = Date.now();
       if (now < exitConfirmUntilRef.current) {
-        // Confirmed second Back press within 2.2s: allow exiting cleanly
+        // Confirmed second Back press within 2.2s: exit cleanly
         setShowExitToast(false);
-        if (fromTizenKey && isTizenTv()) {
+        if (source === 'capacitor') {
+          CapApp.exitApp().catch(() => {});
+        } else if (source === 'key' && isTizen) {
           exitTizenApp();
         }
         return;
       }
 
       exitConfirmUntilRef.current = now + 2200;
-      if (!fromTizenKey) armBackGuard();
       setShowExitToast(true);
       if (exitToastTimerRef.current) window.clearTimeout(exitToastTimerRef.current);
       exitToastTimerRef.current = window.setTimeout(() => {
@@ -557,25 +613,65 @@ const AppContent: React.FC<AppContentProps> = ({
       }, 2200);
     };
 
-    const onPopState = () => handleBackStep(false);
+    const onPopState = () => {
+      if (isNativeAndroid || isTizen) return;
+      if (suppressPopStateRef.current > 0) {
+        suppressPopStateRef.current -= 1;
+        return;
+      }
+      if (historyDepthRef.current > 0) {
+        historyDepthRef.current -= 1;
+      } else if (homeGuardArmedRef.current) {
+        homeGuardArmedRef.current = false;
+      }
+      handleBackStep('popstate');
+    };
+
     const onEscapeKey = (e: KeyboardEvent) => {
       if (e.key !== 'Escape') return;
       // VideoPlayer handles its own Escape/Back while mounted
       if (playingItemRef.current) return;
-      handleBackStep(true);
+      handleBackStep('key');
     };
 
-    window.addEventListener('popstate', onPopState);
+    if (!isNativeAndroid && !isTizen) {
+      window.addEventListener('pointerdown', armWebHomeGuardOnGesture, { passive: true });
+      window.addEventListener('keydown', armWebHomeGuardOnGesture, { passive: true });
+      window.addEventListener('popstate', onPopState);
+    }
     window.addEventListener('keydown', onEscapeKey);
+
+    let capBackHandle: { remove: () => Promise<void> } | null = null;
+    let disposed = false;
+    if (isNativeAndroid) {
+      CapApp.addListener('backButton', () => {
+        handleBackStep('capacitor');
+      })
+        .then((handle) => {
+          if (disposed) {
+            handle.remove().catch(() => {});
+          } else {
+            capBackHandle = handle;
+          }
+        })
+        .catch(() => {});
+    }
+
     return () => {
-      window.removeEventListener('pointerdown', onUserGesture);
-      window.removeEventListener('keydown', onUserGesture);
-      window.removeEventListener('popstate', onPopState);
+      disposed = true;
+      if (capBackHandle) {
+        capBackHandle.remove().catch(() => {});
+      }
+      if (!isNativeAndroid && !isTizen) {
+        window.removeEventListener('pointerdown', armWebHomeGuardOnGesture);
+        window.removeEventListener('keydown', armWebHomeGuardOnGesture);
+        window.removeEventListener('popstate', onPopState);
+      }
       window.removeEventListener('keydown', onEscapeKey);
       if (exitToastTimerRef.current) window.clearTimeout(exitToastTimerRef.current);
       if (statusToastTimerRef.current) window.clearTimeout(statusToastTimerRef.current);
     };
-  }, [closePlayer]);
+  }, [closePlayer, syncWebHistoryToDepth]);
 
   // Hydrate cached catalog immediately & refresh from Jellyfin whenever the active user changes
   const activeSessionKey = session ? `${session.serverUrl}:${session.userId}:${session.accessToken}` : null;
