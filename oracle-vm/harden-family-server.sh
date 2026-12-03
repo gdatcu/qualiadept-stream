@@ -59,7 +59,7 @@ EOF
 sudo chmod +x /usr/local/bin/jellyfin-watchdog.sh
 
 echo "==> 3. Ensuring modern rclone (for parallel --vfs-read-chunk-streams) & installing rclone services"
-if ! rclone mount --help 2>&1 | grep -q -- '--vfs-read-chunk-streams'; then
+if ! rclone help flags 2>&1 | grep -q -- '--vfs-read-chunk-streams'; then
   echo "   Upgrading rclone to latest stable for parallel Google Drive chunk streaming..."
   sudo apt-get update -qq >/dev/null 2>&1 || true
   sudo apt-get install -y -qq unzip >/dev/null 2>&1 || true
@@ -71,7 +71,7 @@ curl -fsSL https://raw.githubusercontent.com/gdatcu/qualiadept-stream/main/oracl
 curl -fsSL https://raw.githubusercontent.com/gdatcu/qualiadept-stream/main/oracle-vm/rclone-afostodata.service \
   | sudo tee /etc/systemd/system/rclone-afostodata.service >/dev/null
 
-if rclone mount --help 2>&1 | grep -q -- '--vfs-read-chunk-streams'; then
+if rclone help flags 2>&1 | grep -q -- '--vfs-read-chunk-streams'; then
   # Also enable parallel chunk streaming on encrypted /mnt/vault and /mnt/media-enc mounts if present
   for unit in /etc/systemd/system/rclone-vault.service /etc/systemd/system/rclone-media-enc.service; do
     if [ -f "$unit" ] && ! grep -q -- '--vfs-read-chunk-streams' "$unit"; then
