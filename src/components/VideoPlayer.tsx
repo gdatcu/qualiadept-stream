@@ -28,14 +28,17 @@ import {
   X,
 } from 'lucide-react';
 import {
+  autoEnsureRomanianSubtitle,
   buildAuthHeader,
+  clearItemCleanTranscode,
   fetchItemDetails,
   fetchNextEpisode,
   getCastPlaybackInfo,
   getPlaybackInfo,
-  autoEnsureRomanianSubtitle,
+  markItemNeedsCleanTranscode,
   prefetchPlaybackInfo,
   reportPlaybackProgress,
+  shouldPreferCleanTranscode,
 } from '../services/jellyfin';
 import { getOfflinePlaybackInfo } from '../services/offlineDownloads';
 import {
@@ -146,6 +149,38 @@ function getBufferAheadSeconds(video: HTMLVideoElement): number {
   return 0;
 }
 
+function getItemRuntimeSeconds(targetItem: MediaItem): number {
+  if (targetItem.runtimeTicks && targetItem.runtimeTicks > 0) {
+    return Math.floor(targetItem.runtimeTicks / 10_000_000);
+  }
+  if (targetItem.runtimeMinutes && targetItem.runtimeMinutes > 0) {
+    return targetItem.runtimeMinutes * 60;
+  }
+  return 0;
+}
+
+function computeInitialTargetSeconds(
+  targetItem: MediaItem,
+  opts?: PlaybackStartOptions
+): number {
+  if (typeof opts?.startAtSeconds === 'number') {
+    return Math.max(0, opts.startAtSeconds);
+  }
+  if (opts?.startFromBeginning) {
+    return 0;
+  }
+  const rawResume =
+    targetItem.resumePositionSeconds && targetItem.resumePositionSeconds > 5
+      ? targetItem.resumePositionSeconds
+      : 0;
+  const runtimeSec = getItemRuntimeSeconds(targetItem);
+  // Never auto-resume inside the final 45s (end credits), where playback would immediately end or skip
+  if (runtimeSec > 120 && rawResume >= runtimeSec - 45) {
+    return 0;
+  }
+  return rawResume;
+}
+
 export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   session,
   item,
@@ -178,12 +213,10 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   const subBtnRef = useRef<HTMLButtonElement>(null);
   const isTv = isTizenTv();
   const resumeOverrideRef = useRef<number | null>(
-    typeof startOptions?.startAtSeconds === 'number'
-      ? startOptions.startAtSeconds
-      : startOptions?.startFromBeginning
-      ? 0
-      : null
+    computeInitialTargetSeconds(item, startOptions)
   );
+  const resetCorruptResumeItemIdRef = useRef<string | null>(null);
+  const advancedFromItemIdRef = useRef<string | null>(null);
   const appliedStartSubItemIdRef = useRef<string | null>(null);
   const swipeStartRef = useRef<{ y: number; startBrightness: number; moved: boolean } | null>(null);
   const brightnessHudTimerRef = useRef<number | null>(null);
@@ -209,8 +242,9 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   const [bufferedEndSec, setBufferedEndSec] = useState(0);
   const [networkLabel, setNetworkLabel] = useState(() => getNetworkLabel());
   const [offlineQualityLabel, setOfflineQualityLabel] = useState<string | null>(null);
-  const [forceHls, setForceHls] = useState(false);
-  const [disableHevcFmp4, setDisableHevcFmp4] = useState(false);
+  const [forceHls, setForceHls] = useState(() => shouldPreferCleanTranscode(item.id));
+  const [forceTranscode, setForceTranscode] = useState(() => shouldPreferCleanTranscode(item.id));
+  const [disableHevcFmp4, setDisableHevcFmp4] = useState(() => shouldPreferCleanTranscode(item.id));
   const [decodedSize, setDecodedSize] = useState<{ width: number; height: number } | null>(null);
   const [streamStatus, setStreamStatus] = useState<string | null>(null);
   const [adaptiveNotice, setAdaptiveNotice] = useState<string | null>(null);
@@ -226,8 +260,10 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   playingRef.current = playing;
   const [muted, setMuted] = useState(false);
   const [volume, setVolume] = useState(1);
-  const [currentTime, setCurrentTime] = useState(0);
-  const [duration, setDuration] = useState(0);
+  const [currentTime, setCurrentTime] = useState(() =>
+    computeInitialTargetSeconds(item, startOptions)
+  );
+  const [duration, setDuration] = useState(() => getItemRuntimeSeconds(item));
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [showControls, setShowControls] = useState(true);
   const [controlsActivity, setControlsActivity] = useState(0);
@@ -279,8 +315,13 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   const [showPlaybackInfo, setShowPlaybackInfo] = useState(false);
   const [chapters, setChapters] = useState<ChapterItem[]>([]);
 
-  // Auto-Play Next Episode state
-  const [nextEpisode, setNextEpisode] = useState<MediaItem | null>(null);
+  // Auto-Play Next Episode state (strictly bound to forItemId === item.id so previous-episode state can NEVER leak!)
+  const [nextEpisodeState, setNextEpisodeState] = useState<{
+    forItemId: string;
+    episode: MediaItem;
+  } | null>(null);
+  const nextEpisode =
+    nextEpisodeState?.forItemId === item.id ? nextEpisodeState.episode : null;
   const [nextCountdown, setNextCountdown] = useState<number | null>(null);
   const [nextDismissed, setNextDismissed] = useState(false);
 
@@ -513,36 +554,50 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     });
   }, [stepDownQuality]);
 
-  // Reset next-episode and track selection state ONLY when the played item ID actually changes
+  // Reset next-episode, timeline, and track selection state ONLY when the played item ID actually changes
   // (never when toggling Favorite Heart or refreshing profile metadata!)
   useEffect(() => {
     let active = true;
     const currentSession = sessionRef.current;
     const currentItem = itemRef.current;
-    setNextEpisode(null);
+    const nextInitialTarget = computeInitialTargetSeconds(currentItem, startOptions);
+    const nextRuntimeSec = getItemRuntimeSeconds(currentItem);
+
+    // Immediately pause & clear previous media playback before new item loads so late
+    // timeupdate / ended events from Episode N can NEVER fire during Episode N+1 startup!
+    if (videoRef.current) {
+      videoRef.current.pause();
+    }
+    advancedFromItemIdRef.current = null;
+    resetCorruptResumeItemIdRef.current = null;
+    autoReconnectCountRef.current = 0;
+
+    setNextEpisodeState(null);
     setNextCountdown(null);
     setNextDismissed(false);
+    setCurrentTime(nextInitialTarget);
+    setDuration(nextRuntimeSec);
+    setBufferAheadSec(0);
+    setBufferedEndSec(0);
     setSelectedAudioIndex(startOptions?.audioIndex ?? null);
     setActiveTextSubIndex(null);
     setBurnInSubIndex(null);
     setSubtitleCues([]);
     setLoadingSubtitles(false);
-    setForceHls(false);
-    setDisableHevcFmp4(false);
+    const preferClean = shouldPreferCleanTranscode(currentItem.id);
+    setForceHls(preferClean);
+    setForceTranscode(preferClean);
+    setDisableHevcFmp4(preferClean);
     setDecodedSize(null);
     setChapters([]);
     setShowChaptersMenu(false);
     setSubtitleOffsetSec(0);
     setStreamStatus(langRef.current === 'ro' ? 'Se pregătește redarea...' : 'Preparing stream...');
-    resumeOverrideRef.current =
-      typeof startOptions?.startAtSeconds === 'number'
-        ? startOptions.startAtSeconds
-        : startOptions?.startFromBeginning
-        ? 0
-        : null;
+    resumeOverrideRef.current = nextInitialTarget;
     appliedStartSubItemIdRef.current = null;
     stallTimestampsRef.current = [];
     hasStartedPlayingRef.current = false;
+    streamStartedAtRef.current = 0;
     userPausedRef.current = false;
     nextPrefetchedIdRef.current = null;
     if (!manualQualityLockedRef.current) {
@@ -556,8 +611,11 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     });
 
     if (currentItem.type === 'Episode') {
+      const targetItemId = currentItem.id;
       fetchNextEpisode(currentSession, currentItem).then((ep) => {
-        if (active) setNextEpisode(ep);
+        if (active && ep && ep.id !== targetItemId) {
+          setNextEpisodeState({ forItemId: targetItemId, episode: ep });
+        }
       });
     }
     return () => {
@@ -709,8 +767,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       const canUseOffline =
         (quality === 'auto' || !manualQualityLockedRef.current) &&
         selectedAudioIndex === null &&
-        burnInSubIndex === null &&
-        !forceHls;
+        burnInSubIndex === null;
 
       if (canUseOffline) {
         const offline = await getOfflinePlaybackInfo(currentItem.id);
@@ -733,6 +790,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
         audioStreamIndex: selectedAudioIndex,
         burnInSubtitleIndex: burnInSubIndex,
         forceHls,
+        forceTranscode,
         disableHevcFmp4,
         bypassCache: retryNonce > 0,
       });
@@ -774,10 +832,13 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     selectedAudioIndex,
     burnInSubIndex,
     forceHls,
+    forceTranscode,
     disableHevcFmp4,
     retryNonce,
   ]);
 
+  const startOptionsRef = useRef(startOptions);
+  startOptionsRef.current = startOptions;
   const stepDownQualityRef = useRef(stepDownQuality);
   stepDownQualityRef.current = stepDownQuality;
   const recordStallRef = useRef(recordStall);
@@ -797,6 +858,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     let networkRetries = 0;
     let mediaRetries = 0;
     let initialFragFailures = 0;
+    let parsingOrCodecErrors = 0;
     let retryTimer: number | null = null;
     let cleanupNative: (() => void) | null = null;
 
@@ -808,10 +870,11 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     const initialSeekTarget =
       resumeOverrideRef.current !== null
         ? resumeOverrideRef.current
-        : currentItem.resumePositionSeconds && currentItem.resumePositionSeconds > 5
-        ? currentItem.resumePositionSeconds
-        : 0;
+        : computeInitialTargetSeconds(currentItem, startOptionsRef.current);
     resumeOverrideRef.current = null;
+    if (initialSeekTarget > 0 && !hasStartedPlayingRef.current) {
+      setCurrentTime(initialSeekTarget);
+    }
 
     const reportStartOnce = () => {
       if (startReported || isOfflineFile) return;
@@ -881,6 +944,64 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       });
       hlsRef.current = hls;
 
+      // Immediately switches from lossless DirectStream (-c:v copy) or fMP4 remux to a clean
+      // server-transcoded H.264 stream with forced IDR keyframes when segment parsing/muxing fails.
+      const escalateToCleanTranscode = (): boolean => {
+        const canEscalate =
+          playback.playMethod !== 'Transcode' ||
+          playback.streamUrl.includes('SegmentContainer=mp4');
+        if (!canEscalate) return false;
+        markItemNeedsCleanTranscode(currentItem.id, !currentSession.isHidden);
+        const isRo = langRef.current === 'ro';
+        const cur = video.currentTime || 0;
+        resumeOverrideRef.current = cur > 1 ? cur : initialSeekTarget;
+        hls?.stopLoad();
+        setStreamStatus(
+          isRo
+            ? 'Se optimizează fluxul video (H.264 compatibil)...'
+            : 'Optimizing video stream (compatible H.264)...'
+        );
+        flashAdaptiveNoticeRef.current(
+          isRo
+            ? 'Remux incompatibil · se trece automat la flux H.264 compatibil'
+            : 'Remux incompatible · switching to compatible H.264 stream'
+        );
+        setDisableHevcFmp4(true);
+        setForceHls(true);
+        setForceTranscode(true);
+        return true;
+      };
+
+      // If even clean H.264 transcoding fails at a saved mid-file resume timestamp (e.g. corrupt bytes near EOF),
+      // fall back once to 0:00 so a bad resume point never permanently locks the user out of the video.
+      const fallbackFromUnreadableResume = (): boolean => {
+        if (
+          hasStartedPlayingRef.current ||
+          initialSeekTarget <= 0 ||
+          resetCorruptResumeItemIdRef.current === currentItem.id
+        ) {
+          return false;
+        }
+        resetCorruptResumeItemIdRef.current = currentItem.id;
+        resumeOverrideRef.current = 0;
+        setCurrentTime(0);
+        hls?.stopLoad();
+        const isRo = langRef.current === 'ro';
+        setStreamStatus(
+          isRo ? 'Se pornește redarea de la început...' : 'Starting playback from beginning...'
+        );
+        flashAdaptiveNoticeRef.current(
+          isRo
+            ? 'Poziția salvată nu a putut fi citită · se pornește de la 0:00'
+            : 'Saved position unreadable · starting from 0:00'
+        );
+        setDisableHevcFmp4(true);
+        setForceHls(true);
+        setForceTranscode(true);
+        setRetryNonce((n) => n + 1);
+        return true;
+      };
+
       hls.on(Hls.Events.MEDIA_ATTACHED, () => {
         setStreamStatus(
           langRef.current === 'ro' ? 'Se încarcă lista de redare...' : 'Loading playlist...'
@@ -928,7 +1049,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
         const endByte = stats.loading?.end || 0;
         const transferMs = endByte - firstByte;
         const totalLoadMs = startLoad > 0 ? endByte - startLoad : transferMs;
-        const fragDurationSec = data.frag?.duration || 4;
+        const fragDurationSec = data.frag?.duration || 6;
         // Only sample segments >= 750 KB so small static/cartoon segments never mimic slow 3G/4G pipes
         if (bytes >= 750_000 && firstByte > 0 && transferMs >= 25) {
           const sampleMbps = (bytes * 8) / (transferMs / 1000) / 1_000_000;
@@ -941,6 +1062,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       hls.on(Hls.Events.FRAG_BUFFERED, () => {
         networkRetries = 0;
         initialFragFailures = 0;
+        parsingOrCodecErrors = 0;
         setLoading(false);
         setBuffering(false);
         setSlowBuffering(false);
@@ -963,18 +1085,26 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
             return;
           }
 
-          // Surface non-fatal MSE/worker/segment issues instead of spinning silently at 0:00
+          // Immediately escape broken DirectStream (-c:v copy) remuxes on FRAG_PARSING_ERROR / codec / append errors
+          // instead of letting hls.js retry the same unparseable segment #N for 25s on a single-level playlist!
           if (
             data.details === Hls.ErrorDetails.INTERNAL_EXCEPTION ||
             data.details === Hls.ErrorDetails.BUFFER_ADD_CODEC_ERROR ||
             data.details === Hls.ErrorDetails.BUFFER_APPEND_ERROR ||
             data.details === Hls.ErrorDetails.FRAG_PARSING_ERROR
           ) {
-            if (playback.streamUrl.includes('SegmentContainer=mp4') && !hasStartedPlayingRef.current) {
-              setStreamStatus(
-                isRo ? 'Se trece la flux H.264 compatibil...' : 'Switching to compatible H.264 stream...'
-              );
-              setDisableHevcFmp4(true);
+            parsingOrCodecErrors += 1;
+            if (
+              !hasStartedPlayingRef.current ||
+              Date.now() - lastSeekTsRef.current < 8000 ||
+              parsingOrCodecErrors >= 2 ||
+              data.details === Hls.ErrorDetails.BUFFER_ADD_CODEC_ERROR
+            ) {
+              if (escalateToCleanTranscode()) {
+                return;
+              }
+            }
+            if (parsingOrCodecErrors >= 2 && fallbackFromUnreadableResume()) {
               return;
             }
             setStreamStatus(
@@ -990,6 +1120,9 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
             data.details === Hls.ErrorDetails.FRAG_LOAD_TIMEOUT
           ) {
             initialFragFailures += 1;
+            if (!hasStartedPlayingRef.current && initialFragFailures >= 2 && escalateToCleanTranscode()) {
+              return;
+            }
             const detail = httpCode ? `HTTP ${httpCode}` : isRo ? 'timp expirat' : 'timeout';
             setStreamStatus(
               isRo
@@ -1033,11 +1166,9 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
           return;
         }
 
-        if (data.type === Hls.ErrorTypes.MEDIA_ERROR && playback.streamUrl.includes('SegmentContainer=mp4')) {
-          setStreamStatus(
-            isRo ? 'Se trece la flux H.264 compatibil...' : 'Switching to compatible H.264 stream...'
-          );
-          setDisableHevcFmp4(true);
+        // Before attempting MSE buffer recovery on a MEDIA_ERROR (like fragParsingError), ALWAYS switch out of
+        // DirectStream (-c:v copy) / fMP4 remux into clean H.264 transcoding first!
+        if (data.type === Hls.ErrorTypes.MEDIA_ERROR && escalateToCleanTranscode()) {
           return;
         }
 
@@ -1051,8 +1182,12 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
           return;
         }
 
+        if (fallbackFromUnreadableResume()) {
+          return;
+        }
+
         // If a server restart invalidated PlaySessionId (404/502/503 on HLS playlist/segment),
-        // automatically request a brand-new PlaySessionId up to 2 times before showing an error!
+        // automatically request a brand-new PlaySessionId (with clean transcode) up to 2 times before showing an error!
         if (autoReconnectCountRef.current < 2 && navigator.onLine !== false) {
           autoReconnectCountRef.current += 1;
           const cur = video.currentTime || 0;
@@ -1062,6 +1197,9 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
               ? `Se reînnoiește sesiunea video (${autoReconnectCountRef.current}/2)...`
               : `Refreshing stream session (${autoReconnectCountRef.current}/2)...`
           );
+          setDisableHevcFmp4(true);
+          setForceHls(true);
+          setForceTranscode(true);
           setRetryNonce((n) => n + 1);
           return;
         }
@@ -1119,8 +1257,16 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       const onNativeError = () => {
         const isRo = langRef.current === 'ro';
         if (!isOfflineFile && !playback.isHls) {
-          // Direct Play failed to decode — immediately switch to adaptive HLS
+          // Direct Play failed to decode — preserve exact timestamp and switch straight to clean H.264 HLS transcode
+          const errCode = video.error?.code;
+          if (errCode === 3 || errCode === 4) {
+            markItemNeedsCleanTranscode(currentItem.id, !currentSession.isHidden);
+          }
+          const cur = video.currentTime || 0;
+          resumeOverrideRef.current = cur > 1 ? cur : initialSeekTarget;
+          setDisableHevcFmp4(true);
           setForceHls(true);
+          setForceTranscode(true);
           flashAdaptiveNoticeRef.current(
             isRo
               ? 'Redarea directă nu este suportată · se trece la flux adaptiv'
@@ -1167,12 +1313,18 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     const reportStopOnce = () => {
       if (stopReported || !playback || isOfflineFile) return;
       stopReported = true;
+      const stopPositionSec =
+        video.currentTime > 1
+          ? video.currentTime
+          : !hasStartedPlayingRef.current
+          ? initialSeekTarget
+          : video.currentTime || 0;
       reportPlaybackProgress(
         currentSession,
         currentItem.id,
         playback.mediaSourceId,
         playback.playSessionId,
-        video.currentTime || 0,
+        stopPositionSec,
         true,
         'stop'
       );
@@ -1264,9 +1416,9 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   }, [playback, loading, error, stepDownQuality]);
 
   // Loading & stall recovery watchdog:
-  // - If Direct Play stalls at 0:00 for 8s, automatically fall back to adaptive HLS
-  // - If buffering lasts > 3.5s mid-playback, automatically lower quality first before user waits
-  // - If cold Google Drive HLS startup takes > 16s on cellular/slow link, step down quality cleanly
+  // - Gives cold Google Drive Direct Play MP4s enough time (16s-23s) to read moov + resume byte range without premature abort
+  // - If Direct Play genuinely stalls, switches cleanly to H.264 HLS transcoding (never keyframe-less MP4 DirectStream remux!)
+  // - If buffering lasts > 3.5s mid-playback, automatically lowers quality first before user waits
   // - Hard timeout after 50s of initial loading so the player can never spin forever
   useEffect(() => {
     if ((!loading && !buffering) || error) {
@@ -1274,29 +1426,65 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       return;
     }
 
+    let directPlayGraceTimer: number | null = null;
+    const isDirectPlayStartup = Boolean(
+      loading &&
+        !hasStartedPlayingRef.current &&
+        playback &&
+        !playback.isHls &&
+        !playback.mediaSourceId.startsWith('offline-')
+    );
+
+    const switchStalledDirectPlayToHls = () => {
+      if (hasStartedPlayingRef.current || !playbackRef.current || playbackRef.current.isHls) return;
+      const video = videoRef.current;
+      const cur = video?.currentTime || 0;
+      const fallbackTarget = computeInitialTargetSeconds(itemRef.current, startOptionsRef.current);
+      resumeOverrideRef.current = cur > 1 ? cur : fallbackTarget;
+      setDisableHevcFmp4(true);
+      setForceHls(true);
+      setForceTranscode(true);
+      const isRo = langRef.current === 'ro';
+      flashAdaptiveNotice(
+        isRo
+          ? 'Redarea directă a întârziat · se trece la flux adaptiv'
+          : 'Direct Play stalled · switching to adaptive stream'
+      );
+    };
+
+    // Dedicated Direct Play startup fallback:
+    // Non-faststart MP4s on cold Google Drive rclone crypt require 2-3 sequential Range reads (header -> EOF moov -> resume offset).
+    // Wait 16s; if metadata & hardware video dimensions are ALREADY verified, grant 7s extra before switching to HLS transcode.
+    const directPlayFallbackTimer = isDirectPlayStartup
+      ? window.setTimeout(() => {
+          const video = videoRef.current;
+          if (!video || hasStartedPlayingRef.current) return;
+          const metadataVerified =
+            video.readyState >= 1 && video.videoWidth > 0 && !video.error;
+          if (metadataVerified) {
+            directPlayGraceTimer = window.setTimeout(() => {
+              if (!hasStartedPlayingRef.current) {
+                switchStalledDirectPlayToHls();
+              }
+            }, 7000);
+            return;
+          }
+          switchStalledDirectPlayToHls();
+        }, 16_000)
+      : null;
+
     const nudgeTimer = window.setTimeout(
       () => {
         const video = videoRef.current;
         const hls = hlsRef.current;
-        const currentPlayback = playbackRef.current;
-        const isOffline = Boolean(currentPlayback?.mediaSourceId.startsWith('offline-'));
         const isRo = langRef.current === 'ro';
 
-        // Startup stall on Direct Play (e.g. unsupported HEVC/audio in Android WebView) -> force HLS immediately
-        if (
-          loading &&
-          !hasStartedPlayingRef.current &&
-          currentPlayback &&
-          !currentPlayback.isHls &&
-          !isOffline
-        ) {
-          const resumeSec = itemRef.current.resumePositionSeconds;
-          resumeOverrideRef.current = resumeSec && resumeSec > 5 ? resumeSec : 0;
-          setForceHls(true);
-          flashAdaptiveNotice(
+        if (isDirectPlayStartup) {
+          setSlowBuffering(true);
+          setStreamStatus(
             isRo
-              ? 'Redarea directă a întârziat · se trece la flux adaptiv'
-              : 'Direct Play stalled · switching to adaptive stream'
+              ? 'Se citește fișierul direct din arhiva cloud...'
+              : 'Reading file directly from cloud storage...'
           );
           return;
         }
@@ -1324,12 +1512,16 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
           video.play().catch(() => {});
         }
       },
-      loading ? (playback && !playback.isHls ? 8_000 : 10_000) : 3500
+      loading ? (isDirectPlayStartup ? 9_000 : 10_000) : 3500
     );
 
     // Secondary startup recovery at 16s: if cellular HLS still has 0 buffered seconds, try lower quality
     const startupFallbackTimer =
-      loading && playback && !playback.mediaSourceId.startsWith('offline-') && isCellularConnection()
+      loading &&
+      playback &&
+      playback.isHls &&
+      !playback.mediaSourceId.startsWith('offline-') &&
+      isCellularConnection()
         ? window.setTimeout(() => {
             const video = videoRef.current;
             if (!video || hasStartedPlayingRef.current) return;
@@ -1344,9 +1536,10 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
         : null;
 
     // Automatic stuck-segment recovery (e.g. wedged FFmpeg or transient Wi-Fi/Google Drive hiccup):
-    // After 22s stuck in loading/buffering with < 0.5s forward buffer, automatically issue a fresh PlaySessionId!
+    // After 22s stuck in HLS loading/buffering with < 1.5s forward buffer, issue a fresh PlaySessionId (with clean transcode)!
     const autoReconnectTimer =
       (loading || buffering) &&
+      !isDirectPlayStartup &&
       !userPausedRef.current &&
       playback &&
       !playback.mediaSourceId.startsWith('offline-') &&
@@ -1360,10 +1553,17 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
             autoReconnectCountRef.current += 1;
             const attempt = autoReconnectCountRef.current;
             const cur = video?.currentTime || 0;
-            const resumeSec = itemRef.current.resumePositionSeconds;
-            resumeOverrideRef.current =
-              cur > 1 ? cur : resumeSec && resumeSec > 5 ? resumeSec : 0;
+            const fallbackTarget = computeInitialTargetSeconds(
+              itemRef.current,
+              startOptionsRef.current
+            );
+            resumeOverrideRef.current = cur > 1 ? cur : fallbackTarget;
             setError(null);
+            if (playback.playMethod !== 'Transcode') {
+              setDisableHevcFmp4(true);
+              setForceHls(true);
+              setForceTranscode(true);
+            }
             const isRo = langRef.current === 'ro';
             setStreamStatus(
               isRo ? `Reconectare automată (${attempt}/3)...` : `Auto-reconnecting (${attempt}/3)...`
@@ -1394,6 +1594,8 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
 
     return () => {
       window.clearTimeout(nudgeTimer);
+      if (directPlayFallbackTimer) window.clearTimeout(directPlayFallbackTimer);
+      if (directPlayGraceTimer) window.clearTimeout(directPlayGraceTimer);
       if (startupFallbackTimer) window.clearTimeout(startupFallbackTimer);
       if (autoReconnectTimer) window.clearTimeout(autoReconnectTimer);
       if (hardLoadTimeout) window.clearTimeout(hardLoadTimeout);
@@ -1412,9 +1614,8 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     const triggerReconnect = (notice: string) => {
       if (playbackRef.current?.mediaSourceId.startsWith('offline-')) return;
       const cur = videoRef.current?.currentTime || 0;
-      const resumeSec = itemRef.current.resumePositionSeconds;
-      resumeOverrideRef.current =
-        cur > 1 ? cur : resumeSec && resumeSec > 5 ? resumeSec : 0;
+      const fallbackTarget = computeInitialTargetSeconds(itemRef.current, startOptionsRef.current);
+      resumeOverrideRef.current = cur > 1 ? cur : fallbackTarget;
       setError(null);
       setStreamStatus(
         langRef.current === 'ro' ? 'Se reconectează fluxul...' : 'Reconnecting stream...'
@@ -1436,12 +1637,15 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
 
     window.addEventListener('online', onOnline);
 
-    // If an error occurred while online, automatically retry once after 6 seconds before leaving user stuck
+    // If an error occurred while online, automatically retry once after 6 seconds (forcing clean H.264 transcode)
     const errorAutoRetryTimer =
       error && navigator.onLine !== false && autoReconnectCountRef.current < 3
         ? window.setTimeout(() => {
             autoReconnectCountRef.current += 1;
             const n = autoReconnectCountRef.current;
+            setDisableHevcFmp4(true);
+            setForceHls(true);
+            setForceTranscode(true);
             triggerReconnect(
               langRef.current === 'ro'
                 ? `Reconectare automată (${n}/3)...`
@@ -1474,7 +1678,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
         return;
       }
       const video = videoRef.current;
-      if (!video) return;
+      if (!video || !hasStartedPlayingRef.current) return;
       reportPlaybackProgress(
         session,
         item.id,
@@ -1488,10 +1692,30 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     return () => window.clearInterval(id);
   }, [playback, session, item]);
 
+  // Single-fire per-episode transition helper: guarantees Episode N can NEVER advance more than once
+  // (even if countdown=0, <video onEnded>, and manual "Play Now" overlap within the same render/tick).
+  const triggerPlayNextEpisode = useCallback(
+    (targetEp: MediaItem) => {
+      if (!onPlayNext) return;
+      const currentId = itemRef.current.id;
+      if (advancedFromItemIdRef.current === currentId) return;
+      if (targetEp.id === currentId) return;
+      advancedFromItemIdRef.current = currentId;
+      setNextCountdown(null);
+      userPausedRef.current = false;
+      if (videoRef.current) {
+        videoRef.current.pause();
+      }
+      onPlayNext(targetEp);
+    },
+    [onPlayNext]
+  );
+
   // Pre-warm Next Episode PlaybackInfo 35s before credits finish for instant binge transition
   useEffect(() => {
     if (!nextEpisode || nextPrefetchedIdRef.current === nextEpisode.id) return;
-    if (duration > 40 && currentTime > 0 && duration - currentTime <= 35) {
+    if (loading || Boolean(error) || !hasStartedPlayingRef.current) return;
+    if (duration > 40 && currentTime > 5 && duration - currentTime <= 35) {
       nextPrefetchedIdRef.current = nextEpisode.id;
       prefetchPlaybackInfo(
         session,
@@ -1499,28 +1723,47 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
         manualQualityLockedRef.current ? quality : getRecommendedQuality()
       );
     }
-  }, [currentTime, duration, nextEpisode, session, quality]);
+  }, [currentTime, duration, nextEpisode, session, quality, loading, error]);
 
-  // Trigger Auto-Play Next Episode countdown when within final 15s
+  // Trigger Auto-Play Next Episode countdown ONLY after the current episode has genuinely played
+  // for >= 3s and live media playback is within the final 15s (never on stale previous-episode state!).
   useEffect(() => {
     if (!nextEpisode || !onPlayNext || nextDismissed || nextCountdown !== null) return;
-    if (duration > 30 && currentTime > 0 && duration - currentTime <= 15) {
+    if (loading || Boolean(error) || !hasStartedPlayingRef.current) return;
+    if (advancedFromItemIdRef.current === item.id) return;
+    if (streamStartedAtRef.current <= 0 || Date.now() - streamStartedAtRef.current < 3000) return;
+
+    const liveDur = castStateRef.current.isConnected
+      ? castStateRef.current.duration || duration
+      : videoRef.current?.duration || 0;
+    const liveCur = castStateRef.current.isConnected
+      ? castStateRef.current.currentTime
+      : videoRef.current?.currentTime || 0;
+
+    if (
+      Number.isFinite(liveDur) &&
+      liveDur > 30 &&
+      liveCur > 5 &&
+      liveDur - liveCur <= 15
+    ) {
       setNextCountdown(10);
     }
-  }, [currentTime, duration, nextEpisode, onPlayNext, nextDismissed, nextCountdown]);
+  }, [currentTime, duration, nextEpisode, onPlayNext, nextDismissed, nextCountdown, loading, error, item.id]);
 
-  // Tick the countdown timer
+  // Tick the countdown timer (pausing cleanly while video is paused or buffering)
   useEffect(() => {
     if (nextCountdown === null || !nextEpisode || !onPlayNext) return;
+    if (loading || Boolean(error) || !hasStartedPlayingRef.current) return;
+    if (!playing) return;
     if (nextCountdown <= 0) {
-      onPlayNext(nextEpisode);
+      triggerPlayNextEpisode(nextEpisode);
       return;
     }
     const timer = window.setTimeout(() => {
       setNextCountdown((prev) => (prev !== null ? prev - 1 : null));
     }, 1000);
     return () => window.clearTimeout(timer);
-  }, [nextCountdown, nextEpisode, onPlayNext]);
+  }, [nextCountdown, nextEpisode, onPlayNext, loading, error, playing, triggerPlayNextEpisode]);
 
   const pauseVideo = useCallback(() => {
     if (castStateRef.current.isConnected) {
@@ -1767,7 +2010,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       } else if (e.key === 'f') {
         toggleFullscreen();
       } else if (e.key === 'n' && nextEpisode && onPlayNext) {
-        onPlayNext(nextEpisode);
+        triggerPlayNextEpisode(nextEpisode);
       }
     };
     window.addEventListener('keydown', onKey);
@@ -1776,6 +2019,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     onClose,
     nextEpisode,
     onPlayNext,
+    triggerPlayNextEpisode,
     showSubMenu,
     showQualityMenu,
     showChaptersMenu,
@@ -1842,8 +2086,8 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   const getResumePositionForReload = () => {
     const cur = videoRef.current?.currentTime || currentTime || 0;
     if (cur > 1) return cur;
-    if (!hasStartedPlayingRef.current && item.resumePositionSeconds && item.resumePositionSeconds > 5) {
-      return item.resumePositionSeconds;
+    if (!hasStartedPlayingRef.current) {
+      return computeInitialTargetSeconds(item, startOptions);
     }
     return 0;
   };
@@ -1851,27 +2095,51 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   const handleQualityChange = (nextQuality: QualityPreset) => {
     manualQualityLockedRef.current = true;
     setAutoStability(false);
-    setForceHls(false);
-    setDisableHevcFmp4(false);
-    if (nextQuality === quality) {
+    if (nextQuality === 'auto') {
+      clearItemCleanTranscode(item.id);
+      setForceHls(false);
+      setForceTranscode(false);
+      setDisableHevcFmp4(false);
+    } else {
+      const targetPreset = QUALITY_OPTIONS.find((q) => q.id === nextQuality);
+      const sourceFitsTarget = Boolean(
+        playback?.sourceWidth &&
+          targetPreset?.maxWidth &&
+          playback.sourceWidth <= targetPreset.maxWidth
+      );
+      if (error || slowBuffering || forceTranscode || forceHls || sourceFitsTarget) {
+        setForceHls(true);
+        setForceTranscode(true);
+        setDisableHevcFmp4(true);
+      } else {
+        setForceHls(false);
+        setForceTranscode(false);
+        setDisableHevcFmp4(false);
+      }
+    }
+    if (nextQuality === quality && !error && !slowBuffering) {
       setShowQualityMenu(false);
       return;
     }
+    autoReconnectCountRef.current = 0;
+    resumeOverrideRef.current = getResumePositionForReload();
+    setError(null);
     setQuality(nextQuality);
+    setRetryNonce((n) => n + 1);
     setShowQualityMenu(false);
     bumpControls();
 
     if (castStateRef.current.isConnected) {
       loadOnChromecast({ quality: nextQuality }).catch(() => {});
-      return;
     }
-    resumeOverrideRef.current = getResumePositionForReload();
   };
 
   const handleEnableAutoStability = () => {
     manualQualityLockedRef.current = false;
     setAutoStability(true);
+    clearItemCleanTranscode(item.id);
     setForceHls(false);
+    setForceTranscode(false);
     setDisableHevcFmp4(false);
     clearStableCeiling();
     setShowQualityMenu(false);
@@ -1892,6 +2160,11 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   const handleRetryStream = () => {
     autoReconnectCountRef.current = 0;
     resumeOverrideRef.current = getResumePositionForReload();
+    if (error && playback && playback.playMethod !== 'Transcode') {
+      setDisableHevcFmp4(true);
+      setForceHls(true);
+      setForceTranscode(true);
+    }
     setError(null);
     setRetryNonce((n) => n + 1);
     bumpControls();
@@ -2400,8 +2673,18 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
         onTouchEnd={handleVideoTouchEnd}
         onLoadedMetadata={syncDecodedVideoSize}
         onResize={syncDecodedVideoSize}
-        onTimeUpdate={() => setCurrentTime(videoRef.current?.currentTime || 0)}
-        onDurationChange={() => setDuration(videoRef.current?.duration || 0)}
+        onTimeUpdate={() => {
+          const tNow = videoRef.current?.currentTime || 0;
+          // Preserve displayed resume target while a new stream is still attaching/seeking its first segment
+          if (!hasStartedPlayingRef.current && tNow < 0.5 && currentTime > 1) return;
+          setCurrentTime(tNow);
+        }}
+        onDurationChange={() => {
+          const dNow = videoRef.current?.duration || 0;
+          if (Number.isFinite(dNow) && dNow > 0) {
+            setDuration(dNow);
+          }
+        }}
         onPlay={() => setPlaying(true)}
         onPlaying={() => {
           syncDecodedVideoSize();
@@ -2438,13 +2721,14 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
           setShowControls(true);
         }}
         onEnded={() => {
+          if (loading || !hasStartedPlayingRef.current) return;
           if (repeatMode === 'one' && videoRef.current) {
             videoRef.current.currentTime = 0;
             videoRef.current.play().catch(() => {});
             return;
           }
           if (nextEpisode && onPlayNext && !nextDismissed) {
-            onPlayNext(nextEpisode);
+            triggerPlayNextEpisode(nextEpisode);
           }
         }}
         crossOrigin="anonymous"
@@ -2922,7 +3206,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       )}
 
       {/* Auto-Play Next Episode Countdown Overlay */}
-      {nextEpisode && nextCountdown !== null && !nextDismissed && onPlayNext && (
+      {nextEpisode && nextCountdown !== null && !nextDismissed && !loading && onPlayNext && (
         <div className="absolute bottom-24 right-3 sm:bottom-28 sm:right-6 z-30 w-[min(92vw,20rem)] overflow-hidden rounded-2xl border border-white/15 bg-surface/95 p-4 shadow-2xl backdrop-blur-xl animate-fade-in">
           <div className="flex items-start justify-between gap-2">
             <span className="text-xs font-bold uppercase tracking-wider text-violet-400">
@@ -2945,7 +3229,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
           </p>
           <div className="mt-3 flex items-center gap-2">
             <button
-              onClick={() => onPlayNext(nextEpisode)}
+              onClick={() => triggerPlayNextEpisode(nextEpisode)}
               className="flex flex-1 items-center justify-center gap-2 rounded-xl bg-white py-2 text-xs font-bold text-obsidian transition hover:bg-zinc-200 focus:outline-none focus:ring-4 focus:ring-violet-400"
             >
               <Play className="h-3.5 w-3.5 fill-obsidian" />
@@ -3225,7 +3509,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
             {nextEpisode && onPlayNext && (
               <button
                 data-tv-pill={isTv ? 'true' : undefined}
-                onClick={() => onPlayNext(nextEpisode)}
+                onClick={() => triggerPlayNextEpisode(nextEpisode)}
                 title={`${t.nextEpisode}: ${nextEpisode.name}`}
                 className={
                   isTv

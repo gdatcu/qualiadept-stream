@@ -153,6 +153,7 @@ export interface PlaybackInfo {
   audioCodec?: string;
   audioChannels?: number;
   container?: string;
+  sourceSizeBytes?: number;
 }
 
 export interface AuthSession {

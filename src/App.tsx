@@ -314,6 +314,12 @@ const AppContent: React.FC<AppContentProps> = ({
     }
   }, [handleSessionExpired]);
 
+  const nextEpStartOptsRef = useRef<PlaybackStartOptions>({ startFromBeginning: true });
+  const handlePlayNextEpisode = useCallback((nextEp: MediaItem) => {
+    setPlayStartOptions(nextEpStartOptsRef.current);
+    setPlayingItem(nextEp);
+  }, []);
+
   const loadLibrary = useCallback(
     async (activeSession: AuthSession, options?: { background?: boolean }) => {
       const cached = !activeSession.isDemo
@@ -1517,15 +1523,9 @@ const AppContent: React.FC<AppContentProps> = ({
             session={session}
             item={playingItem}
             startOptions={playStartOptions}
-            onPlayNext={(nextEp) => {
-              setPlayStartOptions(undefined);
-              setPlayingItem(nextEp);
-            }}
+            onPlayNext={handlePlayNextEpisode}
             onToggleFavorite={handleToggleFavorite}
-            onClose={() => {
-              setPlayStartOptions(undefined);
-              closePlayer();
-            }}
+            onClose={closePlayer}
           />
         </Suspense>
       )}
