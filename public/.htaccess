@@ -4,6 +4,12 @@
 </IfModule>
 
 <IfModule mod_headers.c>
+  Header always set X-Content-Type-Options "nosniff"
+  Header always set X-Frame-Options "DENY"
+  Header always set Referrer-Policy "no-referrer"
+  Header always set Permissions-Policy "camera=(), microphone=(), geolocation=(), payment=(), usb=()"
+  Header always set Content-Security-Policy "default-src 'self'; script-src 'self' https://www.gstatic.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: blob: https://media.qualiadept.eu https://image.tmdb.org https://upload.wikimedia.org https://*.blender.org; media-src 'self' blob: https://media.qualiadept.eu https://test-streams.mux.dev https://commondatastorage.googleapis.com; connect-src 'self' https://media.qualiadept.eu https://stream.qualiadept.eu https://api.themoviedb.org https://api.github.com https://translate.googleapis.com https://test-streams.mux.dev https://commondatastorage.googleapis.com; frame-src https://www.youtube-nocookie.com; worker-src 'self' blob:; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'"
+
   <FilesMatch "^(index\.html|sw\.js|registerSW\.js|manifest\.webmanifest|app-version\.json)$">
     Header set Cache-Control "no-cache, no-store, must-revalidate"
     Header set Pragma "no-cache"

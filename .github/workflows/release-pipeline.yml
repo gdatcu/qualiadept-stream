@@ -1,7 +1,10 @@
-name: Build & Deploy Qualiadept Stream (Web + Android APK Releases)
+name: 5-Layer Test, Security & Gated Release Pipeline
 
 on:
   push:
+    branches:
+      - main
+  pull_request:
     branches:
       - main
   workflow_dispatch:
@@ -9,9 +12,13 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: release-pipeline-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
 jobs:
-  build-and-deploy:
-    name: Build & Deploy to Hostico (stream.qualiadept.eu)
+  unit-integration-security:
+    name: "Layers 1, 2 & 4: Unit, Integration, Static Security & Build"
     runs-on: ubuntu-latest
 
     steps:
@@ -27,6 +34,15 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      - name: Layer 4 — Production dependency vulnerability audit
+        run: npm audit --omit=dev --audit-level=high
+
+      - name: Layers 1, 2 & 4 — Unit, Data Integrity, Integration & Static Security tests
+        run: npm run test
+
+      - name: Layer 1 — Generate test coverage report
+        run: npm run test:coverage
+
       - name: Build production bundle
         env:
           VITE_APP_VERSION: "1.0.${{ github.run_number }}"
@@ -34,26 +50,55 @@ jobs:
           VITE_TMDB_API_KEY: ${{ secrets.TMDB_API_KEY }}
         run: npm run build
 
-      - name: Deploy dist/ to Hostico via FTPS
-        uses: SamKirkland/FTP-Deploy-Action@v4.3.5
+      - name: Upload production dist/ artifact
+        uses: actions/upload-artifact@v4
         with:
-          server: ${{ secrets.FTP_SERVER }}
-          username: ${{ secrets.FTP_USERNAME }}
-          password: ${{ secrets.FTP_PASSWORD }}
-          local-dir: ./dist/
-          server-dir: ${{ secrets.FTP_SERVER_DIR || './' }}
-          protocol: ftps
-          port: 21
-          security: loose
-          exclude: |
-            **/.git*
-            **/.git*/**
-            **/node_modules/**
-            downloads/**
-            **/downloads/**
+          name: dist-web
+          path: dist/
+          include-hidden-files: true
+          retention-days: 7
 
-  build-android-apk:
-    name: Build Qualiadept Stream Android APK
+  playwright-e2e-offline-a11y-security:
+    name: "Layers 3 & 4: Playwright E2E, Offline PWA, WCAG AA & Runtime Security"
+    needs: unit-integration-security
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Download production dist/ artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: dist-web
+          path: dist/
+
+      - name: Install Playwright Chromium browser
+        run: npx playwright install --with-deps chromium
+
+      - name: Run Playwright E2E, Offline, Accessibility & Runtime Security (Desktop + Mobile)
+        run: npm run test:e2e
+
+      - name: Upload Playwright report on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-report
+          path: playwright-report/
+          retention-days: 7
+
+  android-apk-and-appium-e2e:
+    name: "Layer 5: Android APK Build & Native Appium E2E"
+    needs: unit-integration-security
     runs-on: ubuntu-latest
 
     steps:
@@ -77,12 +122,11 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      - name: Build web app for Capacitor
-        env:
-          VITE_APP_VERSION: "1.0.${{ github.run_number }}"
-          VITE_APP_VERSION_CODE: "${{ github.run_number }}"
-          VITE_TMDB_API_KEY: ${{ secrets.TMDB_API_KEY }}
-        run: npm run build
+      - name: Download production dist/ artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: dist-web
+          path: dist/
 
       - name: Add & Sync Capacitor Android project
         run: |
@@ -98,17 +142,10 @@ jobs:
         env:
           ANDROID_DEBUG_KEYSTORE_BASE64: ${{ secrets.ANDROID_DEBUG_KEYSTORE_BASE64 }}
           RUN_NUMBER: ${{ github.run_number }}
+          IS_MAIN: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' }}
         run: |
           python3 - <<'PY'
           import base64, os, re, sys
-
-          ks_b64 = os.environ.get("ANDROID_DEBUG_KEYSTORE_BASE64", "").strip()
-          if not ks_b64:
-              sys.exit("ERROR: ANDROID_DEBUG_KEYSTORE_BASE64 secret is missing!")
-
-          ks_path = "android/app/qualiadept.jks"
-          with open(ks_path, "wb") as f:
-              f.write(base64.b64decode(ks_b64))
 
           run_num = os.environ["RUN_NUMBER"]
           gradle_path = "android/app/build.gradle"
@@ -118,34 +155,47 @@ jobs:
           text = re.sub(r"versionCode\s+\d+", f"versionCode {run_num}", text, count=1)
           text = re.sub(r'versionName\s+"[^"]+"', f'versionName "1.0.{run_num}"', text, count=1)
 
-          signing_block = """    signingConfigs {
-                  debug {
-                      storeFile file('qualiadept.jks')
+          ks_b64 = os.environ.get("ANDROID_DEBUG_KEYSTORE_BASE64", "").strip()
+          is_main = os.environ.get("IS_MAIN", "").lower() == "true"
+
+          if ks_b64:
+              ks_path = os.path.abspath("android/app/qualiadept.jks")
+              with open(ks_path, "wb") as f:
+                  f.write(base64.b64decode(ks_b64))
+
+              signing_block = f"""    signingConfigs {{
+                  debug {{
+                      storeFile file('{ks_path}')
                       storePassword 'android'
                       keyAlias 'androiddebugkey'
                       keyPassword 'android'
-                  }
-              }
-              buildTypes {
-                  debug {
+                  }}
+              }}
+              buildTypes {{
+                  debug {{
                       signingConfig signingConfigs.debug
-                  }"""
+                  }}"""
 
-          assert "    buildTypes {" in text, "Expected buildTypes block in android/app/build.gradle"
-          text = text.replace("    buildTypes {", signing_block, 1)
+              assert "    buildTypes {" in text, "Expected buildTypes block in android/app/build.gradle"
+              text = text.replace("    buildTypes {", signing_block, 1)
+              print(f"Configured persistent qualiadept.jks signingConfig at {ks_path} and version 1.0.{run_num}")
+          elif is_main:
+              sys.exit("ERROR: ANDROID_DEBUG_KEYSTORE_BASE64 secret is missing on main branch!")
+          else:
+              print(f"PR build without signing secret — using default debug keystore for version 1.0.{run_num}")
 
           with open(gradle_path, "w", encoding="utf-8") as f:
               f.write(text)
-          print(f"Configured qualiadept.jks signingConfig and version 1.0.{run_num}")
           PY
 
-      - name: Build Android APK (Debug)
+      - name: Build Android APK (Debug — WebView debuggable & persistently signed)
         working-directory: android
         run: |
           chmod +x gradlew
           ./gradlew assembleDebug
 
       - name: Verify APK uses persistent Qualiadept certificate
+        if: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' }}
         run: |
           python3 - <<'PY'
           import hashlib, struct, sys
@@ -173,6 +223,26 @@ jobs:
               pos = i + 2
           sys.exit("ERROR: Could not parse Qualiadept certificate DER!")
           PY
+
+      - name: Enable KVM permissions for Android Emulator
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: Install Appium & UiAutomator2 driver
+        run: |
+          npm install -g appium
+          appium driver install uiautomator2
+
+      - name: Layer 5 — Run Native Android E2E on Emulator (Appium + WebdriverIO)
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          target: google_apis
+          arch: x86_64
+          profile: pixel_6
+          script: bash scripts/run-appium-ci.sh
 
       - name: Prepare versioned APK, update manifest & Samsung Tizen TV package
         env:
@@ -241,6 +311,54 @@ jobs:
           print("Generated manifest:", manifest)
           PY
 
+      - name: Upload APK & Tizen TV Release Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: Qualiadept-Stream-Releases
+          path: |
+            release-assets/*.apk
+            release-assets/*.zip
+            release-assets/app-version.json
+            release-assets/release-notes.md
+          retention-days: 30
+
+  deploy:
+    name: "Gated Production Deploy (Hostico Web/PWA + APK + GitHub Release)"
+    needs: [playwright-e2e-offline-a11y-security, android-apk-and-appium-e2e]
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Download production dist/ artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: dist-web
+          path: dist/
+
+      - name: Download APK & Tizen TV release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: Qualiadept-Stream-Releases
+          path: release-assets/
+
+      - name: Deploy dist/ to Hostico via FTPS
+        uses: SamKirkland/FTP-Deploy-Action@v4.3.5
+        with:
+          server: ${{ secrets.FTP_SERVER }}
+          username: ${{ secrets.FTP_USERNAME }}
+          password: ${{ secrets.FTP_PASSWORD }}
+          local-dir: ./dist/
+          server-dir: ${{ secrets.FTP_SERVER_DIR || './' }}
+          protocol: ftps
+          port: 21
+          security: loose
+          exclude: |
+            **/.git*
+            **/.git*/**
+            **/node_modules/**
+            downloads/**
+            **/downloads/**
+
       - name: Publish APK & app-version.json to Hostico via FTPS
         env:
           FTP_SERVER: ${{ secrets.FTP_SERVER }}
@@ -306,16 +424,6 @@ jobs:
 
           ftps.quit()
           PY
-
-      - name: Upload APK & Tizen TV Artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: Qualiadept-Stream-Releases
-          path: |
-            release-assets/*.apk
-            release-assets/*.zip
-            release-assets/app-version.json
-          retention-days: 30
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2

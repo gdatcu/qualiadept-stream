@@ -91,7 +91,6 @@ export const MediaRow: React.FC<MediaRowProps> = React.memo(({
             <div
               key={item.id}
               data-tv-card="true"
-              role="button"
               tabIndex={0}
               onClick={() => onSelect(item)}
               onKeyDown={(e) => {
@@ -147,7 +146,9 @@ export const MediaRow: React.FC<MediaRowProps> = React.memo(({
                 {!isTv && (
                   <div className="absolute inset-0 flex items-center justify-center bg-obsidian/50 opacity-0 transition group-hover/card:opacity-100">
                     <button
+                      type="button"
                       tabIndex={-1}
+                      aria-label={`${t.playNow}: ${getLocalizedTitleInfo(item, lang).title}`}
                       onClick={(e) => {
                         e.stopPropagation();
                         onPlay(item);
@@ -164,8 +165,10 @@ export const MediaRow: React.FC<MediaRowProps> = React.memo(({
                   <div className="absolute top-2 left-2 z-10 flex items-center gap-1 opacity-0 transition group-hover/card:opacity-100">
                     {onRemoveContinueWatching && (
                       <button
+                        type="button"
                         tabIndex={-1}
                         title={t.removeFromContinueWatching}
+                        aria-label={t.removeFromContinueWatching}
                         onClick={(e) => {
                           e.stopPropagation();
                           onRemoveContinueWatching(item);
@@ -177,8 +180,10 @@ export const MediaRow: React.FC<MediaRowProps> = React.memo(({
                     )}
                     {onTogglePlayed && item.type !== 'BoxSet' && (
                       <button
+                        type="button"
                         tabIndex={-1}
                         title={item.isPlayed ? t.markAsUnplayed : t.markAsPlayed}
+                        aria-label={item.isPlayed ? t.markAsUnplayed : t.markAsPlayed}
                         onClick={(e) => {
                           e.stopPropagation();
                           onTogglePlayed(item);
@@ -194,8 +199,10 @@ export const MediaRow: React.FC<MediaRowProps> = React.memo(({
                     )}
                     {onToggleFavorite && item.type !== 'BoxSet' && (
                       <button
+                        type="button"
                         tabIndex={-1}
                         title={item.isFavorite ? t.removeFromMyList : t.addToMyList}
+                        aria-label={item.isFavorite ? t.removeFromMyList : t.addToMyList}
                         onClick={(e) => {
                           e.stopPropagation();
                           onToggleFavorite(item);

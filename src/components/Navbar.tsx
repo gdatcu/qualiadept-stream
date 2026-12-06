@@ -120,18 +120,20 @@ export const Navbar: React.FC<NavbarProps> = ({
               onTabChange('home');
               onSearchChange('');
             }}
+            aria-label="Qualiadept Stream"
             className="flex-shrink-0 rounded-2xl transition hover:opacity-90"
           >
             <BrandLogo size={isTv ? 'tv' : 'sm'} hideTextOnMobile={!isTv && searchOpen} />
           </button>
 
           {!isTv && (
-            <nav className="hidden md:flex items-center gap-1">
+            <nav aria-label="Primary navigation" className="hidden md:flex items-center gap-1">
               {navItems.map((item) => (
                 <button
                   key={item.id}
+                  data-nav-tab={item.id}
                   onClick={() => onTabChange(item.id)}
-                  className={`flex items-center gap-2 rounded-lg px-3.5 py-2 text-sm font-medium transition ${
+                  className={`flex min-h-[44px] min-w-[44px] items-center justify-center gap-2 rounded-lg px-3.5 py-2 text-sm font-medium transition ${
                     activeTab === item.id
                       ? 'bg-white/10 text-white'
                       : 'text-zinc-300 hover:text-white hover:bg-white/10'
@@ -157,7 +159,7 @@ export const Navbar: React.FC<NavbarProps> = ({
                 target="_blank"
                 rel="noopener noreferrer"
                 title="A Fost Odată — Cărți Audio & eBooks"
-                className="ml-1 flex items-center gap-1.5 rounded-lg border border-amber-400/25 bg-amber-500/10 px-3 py-1.5 text-xs font-semibold text-amber-200 transition hover:border-amber-400/50 hover:bg-amber-500/20 hover:text-white"
+                className="ml-1 flex min-h-[44px] items-center gap-1.5 rounded-lg border border-amber-400/25 bg-amber-500/10 px-3 py-1.5 text-xs font-semibold text-amber-200 transition hover:border-amber-400/50 hover:bg-amber-500/20 hover:text-white"
               >
                 <BookOpen className="h-3.5 w-3.5 text-amber-400" />
                 <span>{t.navAudiobooks}</span>
@@ -449,13 +451,17 @@ export const Navbar: React.FC<NavbarProps> = ({
       </div>
 
       {/* Mobile tab bar */}
-      <div className="flex md:hidden items-center justify-around overflow-x-auto no-scrollbar border-t border-white/5 bg-obsidian/90 px-1.5 py-1.5">
+      <nav
+        aria-label="Mobile navigation"
+        className="flex md:hidden items-center justify-around overflow-x-auto no-scrollbar border-t border-white/5 bg-obsidian/90 px-1.5 py-1"
+      >
         {navItems.map((item) => (
           <button
             key={item.id}
+            data-mobile-nav-tab={item.id}
             onClick={() => onTabChange(item.id)}
-            className={`flex flex-shrink-0 items-center gap-1 rounded-lg px-2 py-1 text-xs font-semibold ${
-              activeTab === item.id ? 'text-violet-400' : 'text-zinc-400'
+            className={`flex min-h-[44px] min-w-[44px] flex-shrink-0 items-center justify-center gap-1 rounded-lg px-2.5 py-2 text-xs font-semibold ${
+              activeTab === item.id ? 'text-violet-300' : 'text-zinc-300'
             }`}
           >
             {item.id === 'family' && <Crown className="h-3 w-3 text-amber-400" />}
@@ -473,7 +479,7 @@ export const Navbar: React.FC<NavbarProps> = ({
             )}
           </button>
         ))}
-      </div>
+      </nav>
     </header>
   );
 };
