@@ -53,8 +53,8 @@ describe('Layer 5 — Qualiadept Stream Native Android E2E (Capacitor WebView)',
     const heroHeading = await $("//*[contains(text(), 'Tears of Steel')]");
     await heroHeading.waitForDisplayed({ timeout: 25_000 });
 
-    // 3. Navigate to Series tab and verify Series item renders
-    const seriesTab = await $("//nav//button[contains(., 'Series')]");
+    // 3. Navigate to Series tab in the mobile navigation bar and verify Series item renders
+    const seriesTab = await $("//nav[@aria-label='Mobile navigation']//button[@data-mobile-nav-tab='series']");
     await seriesTab.waitForDisplayed({ timeout: 15_000 });
     await seriesTab.click();
 
