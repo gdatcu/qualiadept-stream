@@ -23,13 +23,26 @@ async function switchToAppWebView(timeoutMs = 30_000): Promise<void> {
   );
 }
 
+async function dismissUpdateModalIfPresent(): Promise<void> {
+  const modal = await $("//*[@data-tv-scope='modal']");
+  if (await modal.isExisting() && (await modal.isDisplayed())) {
+    const closeBtn = await $("//*[@data-tv-scope='modal']//button[1]");
+    if (await closeBtn.isExisting()) {
+      await closeBtn.click();
+      await driver.pause(400);
+    }
+  }
+}
+
 describe('Layer 5 — Qualiadept Stream Native Android E2E (Capacitor WebView)', () => {
   it('launches APK, enters Demo Preview, navigates, and persists session across cold relaunch', async () => {
     await switchToAppWebView();
+    await dismissUpdateModalIfPresent();
 
     // 1. Verify LoginScreen renders inside Capacitor WebView and switch to English
     const enBtn = await $("//button[normalize-space(.)='EN']");
     await enBtn.waitForDisplayed({ timeout: 25_000 });
+    await dismissUpdateModalIfPresent();
     await enBtn.click();
 
     const demoBtn = await $("//button[contains(., 'Launch Demo Preview')]");

@@ -20,10 +20,21 @@ jobs:
   unit-integration-security:
     name: "Layers 1, 2 & 4: Unit, Integration, Static Security & Build"
     runs-on: ubuntu-latest
+    outputs:
+      version_code: ${{ steps.version.outputs.version_code }}
+      version_name: ${{ steps.version.outputs.version_name }}
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Compute monotonic release version
+        id: version
+        run: |
+          VER_CODE=$((100 + ${{ github.run_number }}))
+          echo "version_code=${VER_CODE}" >> "$GITHUB_OUTPUT"
+          echo "version_name=1.0.${VER_CODE}" >> "$GITHUB_OUTPUT"
+          echo "Computed version: 1.0.${VER_CODE} (versionCode=${VER_CODE})"
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -45,8 +56,8 @@ jobs:
 
       - name: Build production bundle
         env:
-          VITE_APP_VERSION: "1.0.${{ github.run_number }}"
-          VITE_APP_VERSION_CODE: "${{ github.run_number }}"
+          VITE_APP_VERSION: ${{ steps.version.outputs.version_name }}
+          VITE_APP_VERSION_CODE: ${{ steps.version.outputs.version_code }}
           VITE_TMDB_API_KEY: ${{ secrets.TMDB_API_KEY }}
         run: npm run build
 
@@ -141,7 +152,7 @@ jobs:
       - name: Configure persistent Android signing key & versionCode
         env:
           ANDROID_DEBUG_KEYSTORE_BASE64: ${{ secrets.ANDROID_DEBUG_KEYSTORE_BASE64 }}
-          RUN_NUMBER: ${{ github.run_number }}
+          RUN_NUMBER: ${{ needs.unit-integration-security.outputs.version_code }}
           IS_MAIN: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' }}
         run: |
           python3 - <<'PY'
@@ -246,14 +257,14 @@ jobs:
 
       - name: Prepare versioned APK, update manifest & Samsung Tizen TV package
         env:
-          VITE_APP_VERSION: "1.0.${{ github.run_number }}"
-          RUN_NUMBER: ${{ github.run_number }}
+          VITE_APP_VERSION: ${{ needs.unit-integration-security.outputs.version_name }}
+          RUN_NUMBER: ${{ needs.unit-integration-security.outputs.version_code }}
         run: |
           mkdir -p release-assets
-          APK_NAME="Qualiadept-Stream-v1.0.${{ github.run_number }}.apk"
+          APK_NAME="Qualiadept-Stream-v${VITE_APP_VERSION}.apk"
           cp android/app/build/outputs/apk/debug/app-debug.apk "release-assets/$APK_NAME"
           node scripts/build-tizen.mjs
-          (cd tizen-dist && zip -qr "../release-assets/Qualiadept-Stream-Samsung-TV-Tizen-v1.0.${{ github.run_number }}.zip" .)
+          (cd tizen-dist && zip -qr "../release-assets/Qualiadept-Stream-Samsung-TV-Tizen-v${VITE_APP_VERSION}.zip" .)
           python3 - <<'PY'
           import datetime, json, os, subprocess
 
@@ -324,7 +335,7 @@ jobs:
 
   deploy:
     name: "Gated Production Deploy (Hostico Web/PWA + APK + GitHub Release)"
-    needs: [playwright-e2e-offline-a11y-security, android-apk-and-appium-e2e]
+    needs: [unit-integration-security, playwright-e2e-offline-a11y-security, android-apk-and-appium-e2e]
     if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
     runs-on: ubuntu-latest
 
@@ -365,7 +376,7 @@ jobs:
           FTP_USERNAME: ${{ secrets.FTP_USERNAME }}
           FTP_PASSWORD: ${{ secrets.FTP_PASSWORD }}
           FTP_SERVER_DIR: ${{ secrets.FTP_SERVER_DIR }}
-          RUN_NUMBER: ${{ github.run_number }}
+          RUN_NUMBER: ${{ needs.unit-integration-security.outputs.version_code }}
         run: |
           python3 - <<'PY'
           import ftplib, os, re, ssl
@@ -428,11 +439,11 @@ jobs:
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.0.${{ github.run_number }}
-          name: "Qualiadept Stream v1.0.${{ github.run_number }} (Android + Samsung TV)"
+          tag_name: v${{ needs.unit-integration-security.outputs.version_name }}
+          name: "Qualiadept Stream v${{ needs.unit-integration-security.outputs.version_name }} (Android + Samsung TV)"
           body_path: release-assets/release-notes.md
           files: |
-            release-assets/Qualiadept-Stream-v1.0.${{ github.run_number }}.apk
-            release-assets/Qualiadept-Stream-Samsung-TV-Tizen-v1.0.${{ github.run_number }}.zip
+            release-assets/Qualiadept-Stream-v${{ needs.unit-integration-security.outputs.version_name }}.apk
+            release-assets/Qualiadept-Stream-Samsung-TV-Tizen-v${{ needs.unit-integration-security.outputs.version_name }}.zip
           draft: false
           prerelease: false
