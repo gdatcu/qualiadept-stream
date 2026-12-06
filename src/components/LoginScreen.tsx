@@ -210,7 +210,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
         </button>
       </div>
 
-      <div
+      <main
         className={`relative z-10 w-full animate-fade-in ${
           isTv && hasAnyProfiles && !showLoginForm ? 'max-w-5xl' : 'max-w-xl'
         }`}
@@ -410,11 +410,14 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
 
             <form onSubmit={handleSubmit} className="space-y-4">
               <div>
-                <label className="mb-1.5 block text-xs font-semibold uppercase tracking-wider text-zinc-400">
+                <label
+                  htmlFor="qs-login-username"
+                  className="mb-1.5 block text-xs font-semibold uppercase tracking-wider text-zinc-300"
+                >
                   {t.username}
                 </label>
                 <div className="relative">
-                  <User className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-zinc-500" />
+                  <User className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-zinc-400" />
                   <input
                     id="qs-login-username"
                     type="text"
@@ -433,17 +436,20 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
                     autoCorrect="off"
                     spellCheck={false}
                     required
-                    className="w-full rounded-xl border border-white/10 bg-obsidian/80 py-3 pl-10 pr-4 text-sm text-white placeholder-zinc-500 outline-none transition focus:border-violet-500 focus:ring-2 focus:ring-violet-500/25"
+                    className="w-full rounded-xl border border-white/10 bg-obsidian/80 py-3 pl-10 pr-4 text-sm text-white placeholder-zinc-400 outline-none transition focus:border-violet-500 focus:ring-2 focus:ring-violet-500/25"
                   />
                 </div>
               </div>
 
               <div>
-                <label className="mb-1.5 block text-xs font-semibold uppercase tracking-wider text-zinc-400">
+                <label
+                  htmlFor="qs-login-password"
+                  className="mb-1.5 block text-xs font-semibold uppercase tracking-wider text-zinc-300"
+                >
                   {t.password}
                 </label>
                 <div className="relative">
-                  <Lock className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-zinc-500" />
+                  <Lock className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-zinc-400" />
                   <input
                     id="qs-login-password"
                     type={showPassword ? 'text' : 'password'}
@@ -453,14 +459,14 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
                     autoCapitalize="none"
                     autoCorrect="off"
                     spellCheck={false}
-                    className="w-full rounded-xl border border-white/10 bg-obsidian/80 py-3 pl-10 pr-11 text-sm text-white placeholder-zinc-500 outline-none transition focus:border-violet-500 focus:ring-2 focus:ring-violet-500/25"
+                    className="w-full rounded-xl border border-white/10 bg-obsidian/80 py-3 pl-10 pr-11 text-sm text-white placeholder-zinc-400 outline-none transition focus:border-violet-500 focus:ring-2 focus:ring-violet-500/25"
                   />
                   <button
                     type="button"
                     onClick={() => setShowPassword((v) => !v)}
                     aria-label={showPassword ? t.hidePassword : t.showPassword}
                     title={showPassword ? t.hidePassword : t.showPassword}
-                    className="absolute right-2.5 top-1/2 -translate-y-1/2 rounded-lg p-1.5 text-zinc-400 transition hover:bg-white/10 hover:text-white"
+                    className="absolute right-2.5 top-1/2 -translate-y-1/2 rounded-lg p-1.5 text-zinc-300 transition hover:bg-white/10 hover:text-white"
                   >
                     {showPassword ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
                   </button>
@@ -472,7 +478,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
                 <button
                   type="button"
                   onClick={() => setShowAdvancedServer((v) => !v)}
-                  className="inline-flex items-center gap-1.5 text-[11px] font-medium text-zinc-400 hover:text-zinc-200"
+                  className="inline-flex items-center gap-1.5 text-[11px] font-medium text-zinc-300 hover:text-white"
                 >
                   <Server className="h-3.5 w-3.5" />
                   <span>
@@ -487,8 +493,10 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
 
                 {showAdvancedServer && (
                   <div className="mt-2 relative">
-                    <Server className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-zinc-500" />
+                    <Server className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-zinc-400" />
                     <input
+                      id="qs-login-server"
+                      aria-label={t.serverLabel}
                       type="text"
                       value={serverUrl}
                       onChange={(e) => setServerUrl(e.target.value)}
@@ -497,7 +505,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
                       autoCorrect="off"
                       spellCheck={false}
                       required
-                      className="w-full rounded-xl border border-white/10 bg-obsidian/80 py-2.5 pl-10 pr-4 text-xs text-white placeholder-zinc-500 outline-none transition focus:border-violet-500"
+                      className="w-full rounded-xl border border-white/10 bg-obsidian/80 py-2.5 pl-10 pr-4 text-xs text-white placeholder-zinc-400 outline-none transition focus:border-violet-500"
                     />
                   </div>
                 )}
@@ -523,7 +531,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
               <>
                 <div className="my-5 flex items-center gap-3">
                   <div className="h-px flex-1 bg-white/10" />
-                  <span className="text-xs font-medium text-zinc-500">{t.orPreviewNow}</span>
+                  <span className="text-xs font-medium text-zinc-400">{t.orPreviewNow}</span>
                   <div className="h-px flex-1 bg-white/10" />
                 </div>
 
@@ -540,11 +548,11 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
           </div>
         )}
 
-        <p className="mt-6 text-center text-xs text-zinc-500">
-          {t.hostedOn} <span className="text-zinc-300">qualiadept.eu</span> ·{' '}
-          <span className="text-zinc-400">v{APP_VERSION_NAME}</span>
+        <p className="mt-6 text-center text-xs text-zinc-400">
+          {t.hostedOn} <span className="text-zinc-200">qualiadept.eu</span> ·{' '}
+          <span className="text-zinc-300">v{APP_VERSION_NAME}</span>
         </p>
-      </div>
+      </main>
     </div>
   );
 };

@@ -484,7 +484,7 @@ const CANONICAL_LANG_MAP: Record<string, string> = {
   kor: 'ko',
 };
 
-const ROMANIAN_LABEL_RE = /\b(romanian|rom[âa]n[ăa]|ro|ron|rum)\b/i;
+const ROMANIAN_LABEL_RE = /(?:^|[^\p{L}])(romanian|rom[âa]n[ăa]|ro|ron|rum)(?:$|[^\p{L}])/iu;
 
 export function normalizeSubtitleLang(langCode?: string | null, label?: string | null): string {
   const raw = (langCode || '').trim().toLowerCase();
