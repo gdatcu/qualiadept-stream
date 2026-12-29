@@ -59,8 +59,11 @@ FFPROBE=(docker exec jellyfin /usr/lib/jellyfin-ffmpeg/ffprobe -v error -print_f
 die() { echo "ERROR: $*" >&2; exit 1; }
 log() { echo "[$(date '+%F %T')] $*"; }
 # Exact first-column match in state.tsv (paths contain spaces, brackets and dots)
-is_done() { awk -F'\t' -v r="$1" '$1 == r { found = 1 } END { exit !found }' "$WORK/state.tsv"; }
-forget() { awk -F'\t' -v r="$1" '$1 != r' "$WORK/state.tsv" > "$WORK/state.tmp" && mv "$WORK/state.tmp" "$WORK/state.tsv"; }
+# (the path goes through ENVIRON, not awk -v, so backslashes in file names are not interpreted)
+is_done() { R="$1" awk -F'\t' '$1 == ENVIRON["R"] { found = 1 } END { exit !found }' "$WORK/state.tsv"; }
+forget() { R="$1" awk -F'\t' '$1 != ENVIRON["R"]' "$WORK/state.tsv" > "$WORK/state.tmp" && mv "$WORK/state.tmp" "$WORK/state.tsv"; }
+# The main video stream: the first video stream that is not embedded cover art
+MAIN_VIDEO='[.streams[]|select(.codec_type=="video" and (.disposition.attached_pic//0)==0)][0]'
 
 case "$CMD" in plan|convert|undo) ;; *) sed -n '2,45p' "$0"; exit 2 ;; esac
 [ -n "$MEDIA_REMOTE" ] || die "set MEDIA_REMOTE (see: rclone listremotes; it is the remote mounted at $MOUNT)"
@@ -70,17 +73,19 @@ command -v jq >/dev/null || die "jq not found (sudo apt-get install -y jq)"
 docker ps >/dev/null 2>&1 || die "this user can't run docker: add it to the docker group (rclone.conf is per user, so don't use sudo)"
 docker exec jellyfin test -x /usr/lib/jellyfin-ffmpeg/ffmpeg || die "jellyfin container or its ffmpeg not found"
 mountpoint -q "$MOUNT" || die "$MOUNT is not mounted"
+case "$WORK" in ""|/) die "WORK must be a dedicated folder, not '$WORK'" ;; esac
 mkdir -p "$WORK"; touch "$WORK/state.tsv"
 docker exec jellyfin test -d "$CONTAINER_WORK" || die "$WORK is not visible as $CONTAINER_WORK inside the container"
 
 # ---------------------------------------------------------------------------------------- undo
 if [ "$CMD" = undo ]; then
   [ -n "$SCOPE" ] || die "undo needs a folder or file, e.g. undo \"Movies/Blotto (1930)\""
-  rclone lsf -R --files-only --include '*.mkv' "${MEDIA_REMOTE}${REPLACED_DIR}/${SCOPE}" | while IFS= read -r f; do
-    rel="${SCOPE%/}/$f"; [ "${SCOPE##*.}" = mkv ] && rel="$SCOPE"
+  shopt -s nocasematch
+  rclone lsf -R --files-only --ignore-case --include '*.mkv' "${MEDIA_REMOTE}${REPLACED_DIR}/${SCOPE}" | while IFS= read -r f; do
+    if [[ "$SCOPE" == *.mkv ]]; then rel="$SCOPE"; else rel="${SCOPE%/}/$f"; fi
     log "restore $rel"
     rclone moveto "${MEDIA_REMOTE}${REPLACED_DIR}/$rel" "${MEDIA_REMOTE}$rel"
-    rclone deletefile "${MEDIA_REMOTE}${rel%.mkv}.mp4" 2>/dev/null || true
+    rclone deletefile "${MEDIA_REMOTE}${rel%.*}.mp4" 2>/dev/null || true
     forget "$rel"
   done
   log "undo done (sidecar .srt files were left in place; Jellyfin uses them for the MKV too)"
@@ -97,14 +102,15 @@ TOTAL_REENCODE_S=0; TOTAL_REMUX=0; TOTAL_SKIP=0; TOTAL_DONE=0
 for rel in "${FILES[@]}"; do
   if is_done "$rel"; then TOTAL_DONE=$((TOTAL_DONE + 1)); continue; fi
   probe="$("${FFPROBE[@]}" -show_streams -show_format "$CONTAINER_IN/$rel")" || { log "SKIP (ffprobe failed): $rel"; TOTAL_SKIP=$((TOTAL_SKIP + 1)); continue; }
-  vcodec="$(jq -r '[.streams[]|select(.codec_type=="video" and (.disposition.attached_pic//0)==0)][0].codec_name // "none"' <<<"$probe")"
-  pixfmt="$(jq -r '[.streams[]|select(.codec_type=="video")][0].pix_fmt // ""' <<<"$probe")"
-  field="$(jq -r '[.streams[]|select(.codec_type=="video")][0].field_order // "progressive"' <<<"$probe")"
+  vcodec="$(jq -r "$MAIN_VIDEO.codec_name // \"none\"" <<<"$probe")"
+  vindex="$(jq -r "$MAIN_VIDEO.index // \"\"" <<<"$probe")"
+  pixfmt="$(jq -r "$MAIN_VIDEO.pix_fmt // \"\"" <<<"$probe")"
+  field="$(jq -r "$MAIN_VIDEO.field_order // \"progressive\"" <<<"$probe")"
   duration="$(jq -r '.format.duration // "0"' <<<"$probe")"
   n_audio="$(jq '[.streams[]|select(.codec_type=="audio")]|length' <<<"$probe")"
   bitmap="$(jq -r '[.streams[]|select(.codec_type=="subtitle" and (.codec_name=="dvd_subtitle" or .codec_name=="hdmv_pgs_subtitle" or .codec_name=="dvb_subtitle"))]|length' <<<"$probe")"
 
-  if [ "$vcodec" = none ]; then log "SKIP (no video): $rel"; TOTAL_SKIP=$((TOTAL_SKIP + 1)); continue; fi
+  if [ "$vcodec" = none ] || [ -z "$vindex" ]; then log "SKIP (no video): $rel"; TOTAL_SKIP=$((TOTAL_SKIP + 1)); continue; fi
   if [ "$bitmap" -gt 0 ] && [ "$BITMAP_SUBS" != drop ]; then
     log "SKIP ($bitmap bitmap subtitle track(s); BITMAP_SUBS=drop converts anyway): $rel"; TOTAL_SKIP=$((TOTAL_SKIP + 1)); continue
   fi
@@ -121,7 +127,8 @@ for rel in "${FILES[@]}"; do
 
   # Audio: copy AAC, convert everything else to AAC stereo; keep every track and its language
   aargs=(); i=0
-  [ "$n_audio" -gt 0 ] && aargs+=(-disposition:a:0 default)
+  # Only the first audio track is default (clear any other default flag from the source)
+  if [ "$n_audio" -gt 0 ]; then aargs+=(-disposition:a 0 -disposition:a:0 default); fi
   while IFS= read -r acodec; do
     if [ "$acodec" = aac ]; then aargs+=("-c:a:$i" copy); else aargs+=("-c:a:$i" aac "-b:a:$i" 192k "-ac:a:$i" 2); fi
     i=$((i + 1))
@@ -141,7 +148,7 @@ for rel in "${FILES[@]}"; do
   base="$(basename "${rel%.*}")"; job="$WORK/job"; rm -rf "$job"; mkdir -p "$job"
   log "$mode ($vcodec, $field): $rel"
   start=$SECONDS
-  "${FFMPEG[@]}" -i "$CONTAINER_IN/$rel" -map 0:v:0 -map '0:a?' -map_metadata 0 -map_chapters 0 \
+  "${FFMPEG[@]}" -i "$CONTAINER_IN/$rel" -map "0:$vindex" -map '0:a?' -map_metadata 0 -map_chapters 0 \
     "${vargs[@]}" "${aargs[@]}" -threads "$THREADS" \
     -movflags +faststart -max_muxing_queue_size 4096 -f mp4 "$CONTAINER_WORK/job/out.mp4" \
     > "$job/ffmpeg.log" 2>&1 || { tail -20 "$job/ffmpeg.log"; die "ffmpeg failed on $rel"; }
@@ -160,10 +167,10 @@ for rel in "${FILES[@]}"; do
 
   # Verify before touching the remote
   out="$("${FFPROBE[@]}" -show_streams -show_format "$CONTAINER_WORK/job/out.mp4")" || die "ffprobe of the MP4 failed for $rel"
-  out_v="$(jq -r '[.streams[]|select(.codec_type=="video")][0].codec_name' <<<"$out")"
+  out_v="$(jq -r "$MAIN_VIDEO.codec_name // \"none\"" <<<"$out")"
   out_a="$(jq '[.streams[]|select(.codec_type=="audio")]|length' <<<"$out")"
   out_d="$(jq -r '.format.duration // "0"' <<<"$out")"
-  awk -v a="$duration" -v b="$out_d" 'BEGIN{d=a-b; if (d<0) d=-d; exit !(d <= 2 || d <= a*0.005)}' \
+  awk -v a="$duration" -v b="$out_d" 'BEGIN{d=a-b; if (d<0) d=-d; exit !(a > 0 && (d <= 2 || d <= a*0.005))}' \
     || die "duration mismatch for $rel: source $duration s, MP4 $out_d s (nothing uploaded)"
   [ "$out_v" = h264 ] || die "MP4 video is $out_v, expected h264, for $rel (nothing uploaded)"
   [ "$out_a" = "$n_audio" ] || die "MP4 has $out_a audio tracks, source has $n_audio, for $rel (nothing uploaded)"
@@ -171,7 +178,9 @@ for rel in "${FILES[@]}"; do
   # Upload next to the original, then move the original out of the library (never deleted)
   dir="$(dirname "$rel")"
   rclone copyto "$job/out.mp4" "${MEDIA_REMOTE}${rel%.*}.mp4"
-  for srt in "$job"/*.srt; do [ -e "$srt" ] && rclone copyto "$srt" "${MEDIA_REMOTE}${dir}/$(basename "$srt")"; done
+  for srt in "$job"/*.srt; do
+    if [ -e "$srt" ]; then rclone copyto "$srt" "${MEDIA_REMOTE}${dir}/$(basename "$srt")"; fi
+  done
   rclone moveto "${MEDIA_REMOTE}$rel" "${MEDIA_REMOTE}${REPLACED_DIR}/$rel"
   printf '%s\t%s\t%s\t%ss\t%s\n' "$rel" "$mode" "$(date -Is)" "$((SECONDS - start))" \
     "$(( $(stat -c %s "$job/out.mp4") / 1048576 )) MB" >> "$WORK/state.tsv"
@@ -188,7 +197,9 @@ fi
 
 log "finished: see $WORK/state.tsv. Jellyfin sees the new files after the mount's next change poll."
 if [ -n "${JELLYFIN_API_KEY:-}" ]; then
-  curl -fsS -X POST -H "Authorization: MediaBrowser Token=\"$JELLYFIN_API_KEY\"" http://127.0.0.1:8096/Library/Refresh \
+  # Header read from stdin, so the key never shows up in the process list
+  printf 'Authorization: MediaBrowser Token="%s"\n' "$JELLYFIN_API_KEY" \
+    | curl -fsS -X POST -H @- http://127.0.0.1:8096/Library/Refresh \
     && log "Jellyfin library scan started"
 else
   log "now run Dashboard > Libraries > Scan All Libraries in Jellyfin"
