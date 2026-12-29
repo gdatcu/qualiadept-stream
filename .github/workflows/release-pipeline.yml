@@ -4,9 +4,23 @@ on:
   push:
     branches:
       - main
+    paths-ignore:
+      - 'AGENTS.md'
+      - '.agents/**'
+      # Docs and the hand-deployed server configs don't rebuild the app, the APK or redeploy
+      - '**/*.md'
+      - 'oracle-vm/**'
+      - 'cloudflare-monitor/**'
   pull_request:
     branches:
       - main
+    paths-ignore:
+      - 'AGENTS.md'
+      - '.agents/**'
+      # Docs and the hand-deployed server configs don't rebuild the app, the APK or redeploy
+      - '**/*.md'
+      - 'oracle-vm/**'
+      - 'cloudflare-monitor/**'
   workflow_dispatch:
 
 permissions:
