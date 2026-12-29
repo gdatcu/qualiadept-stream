@@ -42,6 +42,9 @@ describe('Jellyfin artwork helpers', () => {
     expect(pixels).not.toBeNull();
     expect(pixels!.length).toBe(8 * 8 * 4);
     for (let i = 3; i < pixels!.length; i += 4) expect(pixels![i]).toBe(255);
+    // A flat mid-gray hash (#808080) must decode back to exactly 128 (no +1 rounding drift)
+    const gray = decodeBlurHash('00Eyb[', 2, 2)!;
+    expect(Array.from(gray.slice(0, 4))).toEqual([128, 128, 128, 255]);
     expect(decodeBlurHash('LEHV6nWB2yk8', 8, 8)).toBeNull();
     expect(decodeBlurHash('', 8, 8)).toBeNull();
     expect(decodeBlurHash('L"HV6nWB2yk8pyo0adR*.7kCMdnj', 8, 8)).toBeNull();

@@ -727,6 +727,8 @@ function mapJellyfinItem(raw: RawJellyfinItem, session: AuthSession): MediaItem 
       maxWidth: isEpisode ? 720 : backdropW,
       quality: backdropQ,
     });
+    // Jellyfin also lists the parent's backdrop hashes in the item's ImageBlurHashes, keyed by tag
+    backdropBlurHash = parentBackdropTag ? raw.ImageBlurHashes?.Backdrop?.[parentBackdropTag] : undefined;
   }
   const posterBlurHash = primaryTag ? raw.ImageBlurHashes?.Primary?.[primaryTag] : undefined;
 

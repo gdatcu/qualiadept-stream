@@ -89,8 +89,8 @@ function srgbToLinear(value: number): number {
 function linearToSrgb(value: number): number {
   const v = Math.max(0, Math.min(1, value));
   return v <= 0.0031308
-    ? Math.round(v * 12.92 * 255 + 0.5)
-    : Math.round((1.055 * Math.pow(v, 1 / 2.4) - 0.055) * 255 + 0.5);
+    ? Math.trunc(v * 12.92 * 255 + 0.5)
+    : Math.trunc((1.055 * Math.pow(v, 1 / 2.4) - 0.055) * 255 + 0.5);
 }
 
 function signPow(value: number, exp: number): number {
