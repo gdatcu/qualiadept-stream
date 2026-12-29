@@ -32,6 +32,7 @@ import {
   prefetchSubtitleCues,
 } from '../utils/subtitles';
 
+import { buildJellyfinImageUrl } from '../utils/images';
 import { isTizenTv } from '../utils/tvNavigation';
 import { APP_VERSION_NAME, isCapacitorNativeApp } from './appUpdate';
 import {
@@ -44,7 +45,10 @@ import {
 
 const SESSION_STORAGE_KEY = 'qualiadept_stream_session_v1';
 const SAVED_PROFILES_KEY = 'qualiadept_stream_profiles_v1';
-const LIBRARY_CACHE_PREFIX = 'qualiadept_library_cache_v3_';
+// v4: image URLs no longer carry the access token (and use cacheable tag= WebP URLs), so cached
+// v3 libraries that still hold token-bearing URLs are dropped on first read.
+const LIBRARY_CACHE_PREFIX = 'qualiadept_library_cache_v4_';
+const LEGACY_LIBRARY_CACHE_PREFIXES = ['qualiadept_library_cache_v3_'];
 const DEVICE_ID_KEY = 'qualiadept_stream_device_id';
 const DEMO_FAVORITES_KEY = 'qualiadept_demo_favorites';
 
@@ -136,6 +140,9 @@ export function loadCachedLibrary(
   userId: string
 ): { items: MediaItem[]; resumeItems: MediaItem[] } | null {
   try {
+    for (const legacy of LEGACY_LIBRARY_CACHE_PREFIXES) {
+      localStorage.removeItem(`${legacy}${userId}`);
+    }
     const raw = localStorage.getItem(`${LIBRARY_CACHE_PREFIX}${userId}`);
     if (!raw) return null;
     const parsed = JSON.parse(raw) as {
@@ -649,6 +656,10 @@ interface RawJellyfinItem {
   BackdropImageTags?: string[];
   ParentBackdropImageTags?: string[];
   ParentBackdropItemId?: string;
+  ImageBlurHashes?: {
+    Primary?: Record<string, string>;
+    Backdrop?: Record<string, string>;
+  };
   ProviderIds?: {
     Imdb?: string;
     Tmdb?: string;
@@ -663,40 +674,63 @@ interface RawJellyfinItem {
 
 function mapJellyfinItem(raw: RawJellyfinItem, session: AuthSession): MediaItem {
   const base = session.serverUrl;
-  const token = encodeURIComponent(session.accessToken);
 
-  const hasPrimary = Boolean(raw.ImageTags?.Primary);
-  const hasBackdrop = Boolean(raw.BackdropImageTags && raw.BackdropImageTags.length > 0);
-  const hasParentBackdrop = Boolean(
-    raw.ParentBackdropItemId && raw.ParentBackdropImageTags?.length
-  );
+  // Image URLs carry the image tag instead of the access token: Jellyfin serves images without
+  // auth, and the tag changes whenever the artwork changes, so the URL can be cached for a year.
+  const primaryTag = raw.ImageTags?.Primary;
+  const backdropTag = raw.BackdropImageTags?.[0];
+  const parentBackdropTag = raw.ParentBackdropImageTags?.[0];
+  const hasPrimary = Boolean(primaryTag);
+  const hasBackdrop = Boolean(backdropTag);
+  const hasParentBackdrop = Boolean(raw.ParentBackdropItemId && parentBackdropTag);
 
   const onTv =
     typeof window !== 'undefined' &&
     (Boolean((window as unknown as { tizen?: unknown }).tizen) || /Tizen/i.test(navigator.userAgent));
-  const posterW = onTv ? 380 : 400;
-  const posterH = onTv ? 570 : 600;
-  const posterQ = onTv ? 85 : 90;
+  // Default src sizes; cards add a srcset (src/utils/images.ts) so the browser picks the width it needs.
+  const posterW = onTv ? 380 : 300;
+  const posterH = onTv ? 570 : 450;
+  const posterQ = 80;
   const backdropW = 1920;
-  const backdropQ = onTv ? 85 : 88;
+  const backdropQ = 80;
   const isEpisode = raw.Type === 'Episode';
 
   const posterUrl = hasPrimary
     ? isEpisode
-      ? `${base}/Items/${raw.Id}/Images/Primary?maxWidth=640&quality=85&api_key=${token}`
-      : `${base}/Items/${raw.Id}/Images/Primary?fillHeight=${posterH}&fillWidth=${posterW}&quality=${posterQ}&api_key=${token}`
+      ? buildJellyfinImageUrl(base, raw.Id, 'Primary', primaryTag, { maxWidth: 640, quality: posterQ })
+      : buildJellyfinImageUrl(base, raw.Id, 'Primary', primaryTag, {
+          fillWidth: posterW,
+          fillHeight: posterH,
+          quality: posterQ,
+        })
     : hasBackdrop
-    ? `${base}/Items/${raw.Id}/Images/Backdrop/0?fillHeight=${posterH}&fillWidth=${posterW}&quality=${posterQ}&api_key=${token}`
+    ? buildJellyfinImageUrl(base, raw.Id, 'Backdrop/0', backdropTag, {
+        fillWidth: posterW,
+        fillHeight: posterH,
+        quality: posterQ,
+      })
     : '';
 
   let backdropUrl = posterUrl;
+  let backdropBlurHash: string | undefined;
   if (isEpisode && hasPrimary) {
-    backdropUrl = `${base}/Items/${raw.Id}/Images/Primary?maxWidth=680&quality=85&api_key=${token}`;
+    backdropUrl = buildJellyfinImageUrl(base, raw.Id, 'Primary', primaryTag, { maxWidth: 680, quality: posterQ });
+    backdropBlurHash = primaryTag ? raw.ImageBlurHashes?.Primary?.[primaryTag] : undefined;
   } else if (hasBackdrop) {
-    backdropUrl = `${base}/Items/${raw.Id}/Images/Backdrop/0?maxWidth=${backdropW}&quality=${backdropQ}&api_key=${token}`;
+    backdropUrl = buildJellyfinImageUrl(base, raw.Id, 'Backdrop/0', backdropTag, {
+      maxWidth: backdropW,
+      quality: backdropQ,
+    });
+    backdropBlurHash = backdropTag ? raw.ImageBlurHashes?.Backdrop?.[backdropTag] : undefined;
   } else if (hasParentBackdrop) {
-    backdropUrl = `${base}/Items/${raw.ParentBackdropItemId}/Images/Backdrop/0?maxWidth=${isEpisode ? 720 : backdropW}&quality=${backdropQ}&api_key=${token}`;
+    backdropUrl = buildJellyfinImageUrl(base, raw.ParentBackdropItemId!, 'Backdrop/0', parentBackdropTag, {
+      maxWidth: isEpisode ? 720 : backdropW,
+      quality: backdropQ,
+    });
+    // Jellyfin also lists the parent's backdrop hashes in the item's ImageBlurHashes, keyed by tag
+    backdropBlurHash = parentBackdropTag ? raw.ImageBlurHashes?.Backdrop?.[parentBackdropTag] : undefined;
   }
+  const posterBlurHash = primaryTag ? raw.ImageBlurHashes?.Primary?.[primaryTag] : undefined;
 
   const runtimeMinutes = raw.RunTimeTicks
     ? Math.round(raw.RunTimeTicks / 10_000_000 / 60)
@@ -726,6 +760,8 @@ function mapJellyfinItem(raw: RawJellyfinItem, session: AuthSession): MediaItem 
     genres: raw.Genres || [],
     posterUrl,
     backdropUrl,
+    posterBlurHash,
+    backdropBlurHash,
     isFavorite: raw.UserData?.IsFavorite ?? false,
     isPlayed: Boolean(raw.UserData?.Played),
     playedPercentage: raw.UserData?.PlayedPercentage,
@@ -976,7 +1012,6 @@ export async function searchJellyfinCatalog(
         )
       : [];
 
-    const token = encodeURIComponent(session.accessToken);
     const people: PersonCredit[] = peopleRes.ok
       ? (
           ((await peopleRes.json()).Items || []) as Array<{
@@ -992,7 +1027,7 @@ export async function searchJellyfinCatalog(
             name: p.Name!,
             type: p.Type || 'Person',
             avatarUrl: p.ImageTags?.Primary
-              ? `${session.serverUrl}/Items/${p.Id}/Images/Primary?tag=${encodeURIComponent(p.ImageTags.Primary)}&fillWidth=300&fillHeight=450&quality=85&api_key=${token}`
+              ? `${session.serverUrl}/Items/${p.Id}/Images/Primary?tag=${encodeURIComponent(p.ImageTags.Primary)}&fillWidth=300&fillHeight=450&quality=80&format=Webp`
               : undefined,
           }))
       : [];
@@ -1150,7 +1185,6 @@ export async function fetchItemDetails(
       }>;
     };
 
-    const token = encodeURIComponent(session.accessToken);
     const base = session.serverUrl;
 
     const rawPeople = Array.isArray(raw.People) ? raw.People : [];
@@ -1162,7 +1196,7 @@ export async function fetchItemDetails(
         role: p.Role || (p.Type && p.Type !== 'Actor' ? p.Type : undefined),
         type: p.Type || 'Actor',
         avatarUrl: p.PrimaryImageTag
-          ? `${base}/Items/${p.Id}/Images/Primary?tag=${encodeURIComponent(p.PrimaryImageTag)}&fillWidth=300&fillHeight=450&quality=85&api_key=${token}`
+          ? `${base}/Items/${p.Id}/Images/Primary?tag=${encodeURIComponent(p.PrimaryImageTag)}&fillWidth=300&fillHeight=450&quality=80&format=Webp`
           : undefined,
       }));
 
@@ -1191,7 +1225,7 @@ export async function fetchItemDetails(
         name: c.Name?.trim() || `Chapter ${idx + 1}`,
         startSeconds: Math.max(0, Math.floor((c.StartPositionTicks || 0) / 10_000_000)),
         imageUrl: c.ImageTag
-          ? `${base}/Items/${itemId}/Images/Chapter/${idx}?tag=${encodeURIComponent(c.ImageTag)}&maxWidth=400&quality=80&api_key=${token}`
+          ? `${base}/Items/${itemId}/Images/Chapter/${idx}?tag=${encodeURIComponent(c.ImageTag)}&maxWidth=400&quality=80&format=Webp`
           : undefined,
       }))
       .sort((a, b) => a.startSeconds - b.startSeconds);

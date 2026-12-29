@@ -61,7 +61,7 @@ describe('persistentStorage & jellyfin session/cache persistence', () => {
   it('recovers gracefully from corrupted session, profiles, and library cache in localStorage', () => {
     localStorage.setItem('qualiadept_stream_session_v1', '{invalid-json');
     localStorage.setItem('qualiadept_stream_profiles_v1', 'not-an-array');
-    localStorage.setItem('qualiadept_library_cache_v3_user1', '{{broken');
+    localStorage.setItem('qualiadept_library_cache_v4_user1', '{{broken');
 
     expect(loadSavedSession()).toBeNull();
     expect(loadSavedProfiles()).toEqual([]);
@@ -132,6 +132,15 @@ describe('persistentStorage & jellyfin session/cache persistence', () => {
 
     clearCachedLibrary('u1');
     expect(loadCachedLibrary('u1')).toBeNull();
+  });
+
+  it('drops legacy v3 library caches that still hold token-bearing image URLs', () => {
+    localStorage.setItem(
+      'qualiadept_library_cache_v3_u2',
+      JSON.stringify({ items: [{ id: 'old', posterUrl: 'https://x/Items/old/Images/Primary?api_key=secret' }] })
+    );
+    expect(loadCachedLibrary('u2')).toBeNull();
+    expect(localStorage.getItem('qualiadept_library_cache_v3_u2')).toBeNull();
   });
 
   it('generates a stable deviceId and valid MediaBrowser auth header', () => {
