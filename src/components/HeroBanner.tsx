@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { Check, Info, Play, Plus, Star } from 'lucide-react';
 import { formatOverviewText, translateGenre, useI18n } from '../i18n';
 import type { MediaItem } from '../types/media';
+import { blurPlaceholderStyle, jellyfinSrcSet } from '../utils/images';
 import { isTizenTv } from '../utils/tvNavigation';
 import { useLocalizedMediaMeta, useTranslatedText } from './TranslatedOverview';
 
@@ -36,11 +37,14 @@ export const HeroBanner: React.FC<HeroBannerProps> = ({
           ? 'h-[66vh] min-h-[460px]'
           : 'h-[78vh] min-h-[540px] max-h-[820px]'
       }`}
+      style={item.backdropUrl && !imgFailed ? blurPlaceholderStyle(item.backdropBlurHash) : undefined}
     >
       {/* Backdrop Image */}
       {item.backdropUrl && !imgFailed && (
         <img
           src={item.backdropUrl}
+          srcSet={jellyfinSrcSet(item.backdropUrl, [960, 1280, 1920])}
+          sizes="100vw"
           alt={item.name}
           onError={() => setImgFailed(true)}
           className="h-full w-full object-cover object-center"

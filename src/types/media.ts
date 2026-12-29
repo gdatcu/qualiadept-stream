@@ -108,6 +108,9 @@ export interface MediaItem {
   genres: string[];
   posterUrl: string;
   backdropUrl: string;
+  /** Jellyfin BlurHash of the poster / backdrop, drawn as a placeholder while the image loads */
+  posterBlurHash?: string;
+  backdropBlurHash?: string;
   isFavorite?: boolean;
   isPlayed?: boolean;
   /** 0 to 100 percentage for Continue Watching */
