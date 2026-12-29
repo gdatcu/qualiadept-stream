@@ -1,4 +1,21 @@
 media.qualiadept.eu {
+	# Compress JSON/text API responses (the library list is ~92 KB raw). Video, audio and images
+	# are not in Caddy's default encode types, so streams and Range requests are untouched.
+	encode zstd gzip
+
+	# Tagged artwork URLs (?tag=...) change whenever the image changes, so they can be cached for
+	# a year. Jellyfin sends "no-store" on every image; replace it once the response is written.
+	@tagged_images {
+		path_regexp tagged_images (?i)^/(Items|Users)/[^/]+/Images/
+		query tag=*
+	}
+	header @tagged_images {
+		Cache-Control "public, max-age=31536000, immutable"
+		-Pragma
+		-Expires
+		defer
+	}
+
 	handle_errors {
 		header Access-Control-Allow-Origin *
 		header Access-Control-Allow-Methods "GET, POST, PUT, DELETE, HEAD, OPTIONS"

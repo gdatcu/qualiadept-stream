@@ -3,6 +3,7 @@ import { Check, ChevronLeft, ChevronRight, Heart, Layers, Play, Star, X } from '
 import { useI18n } from '../i18n';
 import { getLocalizedTitleInfo } from '../services/tmdb';
 import type { MediaItem } from '../types/media';
+import { blurPlaceholderStyle, jellyfinSrcSet } from '../utils/images';
 import { isTizenTv } from '../utils/tvNavigation';
 import { useOfficialRoMetaVersion } from './TranslatedOverview';
 
@@ -86,7 +87,9 @@ export const MediaRow: React.FC<MediaRowProps> = React.memo(({
       >
         {items.map((item) => {
           const isLandscape = showProgress || item.type === 'Episode';
-          const thumbSrc = isLandscape ? item.backdropUrl || item.posterUrl : item.posterUrl;
+          const usesBackdrop = isLandscape && Boolean(item.backdropUrl);
+          const thumbSrc = usesBackdrop ? item.backdropUrl : item.posterUrl;
+          const thumbBlur = usesBackdrop ? item.backdropBlurHash : item.posterBlurHash;
           return (
             <div
               key={item.id}
@@ -113,10 +116,21 @@ export const MediaRow: React.FC<MediaRowProps> = React.memo(({
                 className={`tv-card-frame relative w-full overflow-hidden bg-gradient-to-br from-[#161a2e] via-surface-elevated to-obsidian ${
                   isLandscape ? 'aspect-video' : 'aspect-[2/3]'
                 } ${isTv ? 'rounded-2xl border border-white/15' : ''}`}
+                style={thumbSrc ? blurPlaceholderStyle(thumbBlur) : undefined}
               >
                 {thumbSrc ? (
                   <img
                     src={thumbSrc}
+                    srcSet={jellyfinSrcSet(thumbSrc, isLandscape ? [320, 480, 640, 960] : [200, 300, 400])}
+                    sizes={
+                      isLandscape
+                        ? isTv
+                          ? '17.5rem'
+                          : '(min-width: 640px) 18rem, 16rem'
+                        : isTv
+                        ? '10.5rem'
+                        : '(min-width: 640px) 12rem, 10rem'
+                    }
                     alt={getLocalizedTitleInfo(item, lang).title}
                     loading="lazy"
                     decoding="async"
