@@ -45,6 +45,7 @@ import {
 import { getLocalizedTitleInfo, prefetchOfficialRoMeta } from './services/tmdb';
 import { getCachedTranslation } from './services/translate';
 import { useOfficialRoMetaVersion } from './components/TranslatedOverview';
+import { jellyfinSrcSet } from './utils/images';
 import type {
   AuthSession,
   LibraryView,
@@ -1480,6 +1481,8 @@ const AppContent: React.FC<AppContentProps> = ({
                         {item.posterUrl ? (
                           <img
                             src={item.posterUrl}
+                            srcSet={jellyfinSrcSet(item.posterUrl, [200, 300, 400])}
+                            sizes="(min-width: 1024px) 12rem, (min-width: 640px) 25vw, 45vw"
                             alt={getLocalizedTitleInfo(item, lang).title}
                             loading="lazy"
                             decoding="async"
