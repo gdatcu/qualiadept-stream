@@ -16,7 +16,7 @@
 ### A. Frontend — Hostico Shared Hosting (cPanel)
 - **Domain:** `https://stream.qualiadept.eu`
 - **Stack:** React 18 + Vite + TypeScript + Tailwind CSS + `hls.js` + `lucide-react` + `vite-plugin-pwa`
-- **Auto-Deploy:** `.github/workflows/deploy-hostico.yml` builds `dist/` and deploys automatically to Hostico via FTPS (`port: 21`, `security: loose`) on every push to `main`.
+- **Auto-Deploy:** `.github/workflows/release-pipeline.yml` tests and builds on every push and pull request to `main`; on `main` only, after all test layers pass, its gated `deploy` job uploads `dist/` to Hostico via FTPS (`port: 21`, `security: loose`), publishes the APK and `app-version.json` under `downloads/`, and creates the GitHub Release. Markdown, `AGENTS.md`, `.agents/`, `oracle-vm/` and `cloudflare-monitor/` changes are ignored by it.
   - Uses GitHub Actions secrets: `FTP_SERVER`, `FTP_USERNAME`, `FTP_PASSWORD`, optional `FTP_SERVER_DIR`.
   - Includes `public/.htaccess` for SPA routing.
 
@@ -27,8 +27,8 @@
 - **VCN:** `vcn-streaming` (`public subnet-vcn-streaming`), ports `22`, `80`, `443` open in both Oracle Security List and Ubuntu `iptables`.
 - **Services on VM** (configs in `oracle-vm/`):
   - **Caddy (`caddy:2-alpine`):** Reverse proxy with automatic Let's Encrypt HTTPS for `media.qualiadept.eu` → `jellyfin:8096`.
-  - **Jellyfin (`jellyfin/jellyfin:latest`):** Handles user auth, TMDB artwork/metadata, `.mkv` → HLS live remux/transcoding, subtitles (`.vtt`), and watch progress sync (*Continue Watching*).
-  - **`rclone` (`rclone-gdrive.service`):** Mounts Google Drive (`gdrive:`) read-only at `/mnt/gdrive` (bind-mounted into Jellyfin at `/media` with `rslave` propagation) using a dedicated Google Cloud OAuth Client (`qualiadept-media`, published/production) and a **120 GB / 72h local SSD VFS cache**.
+  - **Jellyfin (`jellyfin/jellyfin:12.4`, pinned):** Handles user auth, TMDB artwork/metadata, `.mkv` → HLS live remux/transcoding, subtitles (`.vtt`), and watch progress sync (*Continue Watching*).
+  - **`rclone` (`rclone-gdrive.service`):** Mounts Google Drive (`gdrive:`) read-only at `/mnt/gdrive` (bind-mounted into Jellyfin at `/media` with `rslave` propagation) using a dedicated Google Cloud OAuth Client (`qualiadept-media`, published/production) and a **70 GB / 48h local SSD VFS cache** (`--vfs-cache-max-size 70G`, `--vfs-cache-max-age 48h`, at least 25 GB kept free).
 
 ### C. Google Drive Library Layout
 Inside `My Drive > qualiadept_stream`:
@@ -53,7 +53,7 @@ Inside `My Drive > qualiadept_stream`:
 
 ## 4. Mobile & Smart TV Support
 - **PWA (iOS & Android):** Configured via `vite-plugin-pwa` with `public/icon-512.png` and `public/icon.svg`. Installable from `https://stream.qualiadept.eu`.
-- **Android Native `.apk` (Capacitor):** Configured in `capacitor.config.ts` (`eu.qualiadept.stream`). Automatically built on every push to `main` and published under **GitHub Releases** (`Qualiadept-Stream-v1.0.<run>.apk`).
+- **Android Native `.apk` (Capacitor):** Configured in `capacitor.config.ts` (`eu.qualiadept.stream`). Automatically built on every push to `main` and published under **GitHub Releases** (`Qualiadept-Stream-v<version>.apk`, plus the Samsung TV `.zip`) and on Hostico under `downloads/` for the in-app updater.
 - **Samsung Smart TV (Tizen):**
   - Full spatial D-pad & Tizen remote navigation (`src/utils/tvNavigation.ts`, handles Arrow keys, Enter, Tizen Back `10009`, and media playback keys).
   - Native Tizen `.wgt` package ready via `npm run build:tizen` → outputs `tizen-dist/` (uses `tizen/config.xml` + `tizen/icon.png`) for sideloading via Tizen Studio + Samsung Developer Mode.
