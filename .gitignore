@@ -20,6 +20,9 @@ playwright-report/
 test-results/
 release-assets/
 
+# TypeScript incremental build info (rewritten by every `tsc -b`)
+*.tsbuildinfo
+
 # Logs & editor
 npm-debug.log*
 .DS_Store

@@ -15,7 +15,7 @@ Open `http://localhost:5173` and sign in with `https://media.qualiadept.eu` (or 
 
 ## Automatic Deployment to Hostico (`stream.qualiadept.eu`)
 
-Every push to `main` automatically builds `dist/` and deploys to Hostico via `.github/workflows/deploy-hostico.yml`.
+Every push to `main` runs `.github/workflows/release-pipeline.yml`: unit, integration and static security tests, the build, Playwright E2E (Desktop Chrome + Mobile Android) and the Android APK with Appium. Only when all of them pass does its **Gated Production Deploy** job upload `dist/` to Hostico over FTPS, publish the APK under `downloads/` and create the GitHub Release. Pull requests run the same tests without deploying. Changes only to Markdown files, `AGENTS.md`, `.agents/`, `oracle-vm/` or `cloudflare-monitor/` don't trigger it.
 
 ### One-Time Setup:
 1. In **Hostico cPanel → Domains**, create subdomain **`stream.qualiadept.eu`** (Document Root e.g. `stream.qualiadept.eu` or `public_html/stream`).
@@ -31,9 +31,10 @@ Every push to `main` automatically builds `dist/` and deploys to Hostico via `.g
 ## Mobile App (Android APK & iOS/Android PWA)
 
 ### 1. Native Android APK (Built Automatically in GitHub Actions)
-Every push to `main` triggers `.github/workflows/build-android.yml` using **Capacitor**:
-1. Open the **Actions** tab in GitHub → click the latest **Build Android APK (Capacitor)** run.
-2. Under **Artifacts**, download **`qualiadept-stream-android-apk`**, unzip `qualiadept-stream.apk`, and install it directly on any Android phone or tablet!
+The same pipeline (`.github/workflows/release-pipeline.yml`, job **Layer 5: Android APK Build & Native Appium E2E**) builds the APK with **Capacitor** on every push to `main`:
+1. Open the latest release under **GitHub → Releases** (`vX.Y.Z`, "Qualiadept Stream vX.Y.Z (Android + Samsung TV)") and download **`Qualiadept-Stream-vX.Y.Z.apk`** (the Samsung TV build is the `Qualiadept-Stream-Samsung-TV-Tizen-vX.Y.Z.zip` next to it).
+2. Install it on any Android phone or tablet. Installed apps then update themselves from the app (`app-version.json` on `stream.qualiadept.eu/downloads/`).
+3. For a pull request, the APK is in the run's **Artifacts** as **`Qualiadept-Stream-Releases`**.
 
 ### 2. Installable PWA (Android & iOS)
 Open **`https://stream.qualiadept.eu`** on your phone:
@@ -47,4 +48,4 @@ Open **`https://stream.qualiadept.eu`** on your phone:
 Ready-to-use backend config files are in `oracle-vm/`:
 - `oracle-vm/docker-compose.yml` — Jellyfin + Caddy (auto HTTPS)
 - `oracle-vm/Caddyfile` — Reverse proxy for `media.qualiadept.eu`
-- `oracle-vm/rclone-gdrive.service` — Systemd service mounting Google Drive with a 120 GB local SSD cache
+- `oracle-vm/rclone-gdrive.service` — Systemd service mounting Google Drive read-only with a 70 GB local SSD cache (48 h max age)
