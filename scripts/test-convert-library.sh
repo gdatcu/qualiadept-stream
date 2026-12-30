@@ -1,0 +1,110 @@
+#!/usr/bin/env bash
+# Tests oracle-vm/convert-library.sh without the VM: docker (Jellyfin's ffmpeg/ffprobe), rclone,
+# mountpoint and df are replaced by stubs, so nothing is converted, uploaded or moved.
+# Checks that a title that fails (ffmpeg error, duration mismatch) is recorded in failed.tsv and
+# skipped while the run goes on, that later runs skip it, that RETRY_FAILED=1 tries it again and a
+# success clears it, and that MAX_FAILURES failures in a row stop the run.
+#   bash scripts/test-convert-library.sh        (needs bash, jq, GNU coreutils)
+set -uo pipefail
+cd "$(git rev-parse --show-toplevel)" || exit 2
+command -v jq > /dev/null || { echo "FAIL: jq is not installed (sudo apt-get install -y jq)"; exit 1; }
+
+T="$(mktemp -d)"; trap 'rm -rf "$T"' EXIT
+MNT="$T/mnt"; WRK="$T/work"; BIN="$T/bin"; CALLS="$T/calls.log"
+mkdir -p "$MNT/Shows/Show (2010)/Season 01" "$WRK" "$BIN"
+for n in "E01 good" "E02 badlen" "E03 ffmpegfail" "E04 good"; do
+  head -c 4096 /dev/zero > "$MNT/Shows/Show (2010)/Season 01/$n.mkv"
+done
+
+# docker ps / docker exec jellyfin <command>; /media-enc and /cache/convert map to the test folders
+cat > "$BIN/docker" << 'EOF'
+#!/usr/bin/env bash
+[ "$1" = ps ] && exit 0
+[ "$1" = exec ] || exit 1
+shift 2
+map() { local p="$1"; p="${p/#\/media-enc/$FAKE_MOUNT}"; p="${p/#\/cache\/convert/$FAKE_WORK}"; printf '%s' "$p"; }
+case "$1" in
+  test) if [ "$2" = -x ]; then exit 0; fi; [ -d "$(map "$3")" ]; exit ;;
+  nice) shift 3 ;;
+esac
+last="${!#}"
+case "$1" in
+  */ffprobe)
+    case "$last" in
+      /cache/convert/*) d=300 ;;
+      *badlen*) d="${FAKE_BADLEN_DURATION:-652}" ;;
+      *) d=300 ;;
+    esac
+    printf '{"streams":[{"index":0,"codec_type":"video","codec_name":"h264","pix_fmt":"yuv420p"},'
+    printf '{"index":1,"codec_type":"audio","codec_name":"aac"}],"format":{"duration":"%s"}}\n' "$d" ;;
+  */ffmpeg)
+    in=""; prev=""; for a in "$@"; do [ "$prev" = -i ] && in="$a"; prev="$a"; done
+    echo "ffmpeg $in" >> "$CALLS"
+    case "$in" in *ffmpegfail*) echo "fake ffmpeg error: invalid data" >&2; exit 1 ;; esac
+    out="$(map "$last")"; head -c 1024 /dev/zero > "$out" ;;
+  *) exit 1 ;;
+esac
+EOF
+printf '#!/usr/bin/env bash\necho "rclone $*" >> "$CALLS"\n' > "$BIN/rclone"
+printf '#!/usr/bin/env bash\nexit 0\n' > "$BIN/mountpoint"
+printf '#!/usr/bin/env bash\nprintf "Avail\\n999999999\\n"\n' > "$BIN/df"
+chmod +x "$BIN"/*
+
+# run [VAR=value ...]: one convert run on the stubbed library; output in $T/out.log, exit code in RC
+run() {
+  : > "$CALLS"
+  env PATH="$BIN:$PATH" MEDIA_REMOTE=test-remote: MOUNT="$MNT" WORK="$WRK" CALLS="$CALLS" \
+    FAKE_MOUNT="$MNT" FAKE_WORK="$WRK" "$@" bash oracle-vm/convert-library.sh convert > "$T/out.log" 2>&1
+  RC=$?
+}
+FAIL=0
+check() { local name="$1"; shift; if "$@"; then echo "ok    $name"; else echo "FAIL  $name"; FAIL=1; fi; }
+rows() { [ "$(grep -c . "$1")" -eq "$2" ]; }
+has() { grep -qF -- "$2" "$1"; }
+no_upload_of() { ! grep '^rclone' "$CALLS" | grep -qF -- "$1"; }
+D="Shows/Show (2010)/Season 01"
+
+echo "--- run 1: two bad titles among good ones"
+run
+check "run 1 exits 0" [ "$RC" -eq 0 ]
+check "run 1 reaches the end" has "$T/out.log" "finished:"
+check "both good titles are in state.tsv" rows "$WRK/state.tsv" 2
+check "the title after the failures was converted" has "$WRK/state.tsv" "$D/E04 good.mkv"
+check "two titles are in failed.tsv" rows "$WRK/failed.tsv" 2
+check "duration mismatch recorded" has "$WRK/failed.tsv" "$D/E02 badlen.mkv"$'\t'"duration mismatch"
+check "ffmpeg error recorded" has "$WRK/failed.tsv" "$D/E03 ffmpegfail.mkv"$'\t'"ffmpeg failed"
+check "ffmpeg log kept for the failed title" test -s "$WRK/failed-logs/Shows_Show__2010__Season_01_E03_ffmpegfail.mkv.log"
+check "nothing uploaded or moved for failed titles" no_upload_of "badlen"
+check "nothing uploaded or moved for failed titles (2)" no_upload_of "ffmpegfail"
+check "summary names the failures" has "$T/out.log" "2 title(s) failed in this run"
+[ "$FAIL" -eq 0 ] || { echo "--- run 1 output"; cat "$T/out.log"; }
+
+echo "--- run 2: failed titles are skipped"
+run
+check "run 2 exits 0" [ "$RC" -eq 0 ]
+check "run 2 runs no ffmpeg at all" bash -c '! grep -q "^ffmpeg" "$0"' "$CALLS"
+check "run 2 says 2 skipped because they failed before" has "$T/out.log" "2 skipped because they failed before"
+
+echo "--- run 3: RETRY_FAILED=1 tries them again, no duplicate rows"
+run RETRY_FAILED=1
+check "run 3 exits 0" [ "$RC" -eq 0 ]
+check "run 3 retried the failed titles" has "$CALLS" "ffmpeg /media-enc/$D/E03 ffmpegfail.mkv"
+check "failed.tsv still has 2 rows" rows "$WRK/failed.tsv" 2
+
+echo "--- run 4: a retried title that now converts leaves failed.tsv"
+run RETRY_FAILED=1 FAKE_BADLEN_DURATION=300
+check "run 4 exits 0" [ "$RC" -eq 0 ]
+check "the fixed title is in state.tsv" has "$WRK/state.tsv" "$D/E02 badlen.mkv"
+check "only the ffmpeg failure is left in failed.tsv" rows "$WRK/failed.tsv" 1
+
+echo "--- run 5: MAX_FAILURES=1 stops the run on the first failure"
+run RETRY_FAILED=1 MAX_FAILURES=1
+check "run 5 exits non-zero" [ "$RC" -ne 0 ]
+check "run 5 says why it stopped" has "$T/out.log" "failed in a row"
+
+echo "--- run 6: a bad MAX_FAILURES is refused"
+run MAX_FAILURES=0
+check "MAX_FAILURES=0 is refused" has "$T/out.log" "MAX_FAILURES must be a whole number"
+
+[ "$FAIL" -eq 0 ] && echo "convert-library.sh: all checks passed" || { echo "--- last output"; cat "$T/out.log"; }
+exit $FAIL
