@@ -1,0 +1,25 @@
+[Unit]
+Description=Rclone Encrypted Media Mount (Movies & Shows)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=notify
+User=ubuntu
+ExecStart=/usr/bin/rclone mount media-crypt: /mnt/media-enc \
+  --allow-other \
+  --read-only \
+  --vfs-cache-mode off \
+  --vfs-read-chunk-size 8M \
+  --vfs-read-chunk-size-limit 128M \
+  --vfs-read-chunk-streams 4 \
+  --dir-cache-time 12h \
+  --buffer-size 32M \
+  --drive-pacer-min-sleep 10ms \
+  --poll-interval 1m
+ExecStop=/bin/fusermount -uz /mnt/media-enc
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
