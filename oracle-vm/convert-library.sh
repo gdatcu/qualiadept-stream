@@ -19,6 +19,12 @@
 #   - never deletes: the original MKV is MOVED on the remote to _replaced-mkv/<same path>, outside
 #     the Movies/ and Shows/ libraries. `undo` moves originals back and removes the MP4s.
 #   - resumable: finished titles are recorded in $WORK/state.tsv and skipped on the next run.
+#   - one bad title doesn't stop the run: an ffmpeg error or a failed check of the MP4 (duration,
+#     video codec, audio tracks) is recorded in $WORK/failed.tsv (its ffmpeg log is kept in
+#     $WORK/failed-logs/), nothing is uploaded for it, and the run goes on with the next title.
+#     Later runs skip those titles until RETRY_FAILED=1. After MAX_FAILURES failures in a row the
+#     run stops, because then the cause is rarely the files. Drive/rclone errors (for example 429)
+#     and a full disk still stop the run at once.
 #
 # Before the first run, check in Jellyfin (Dashboard > Libraries) that the library folders are
 # /media-enc/Movies and /media-enc/Shows, not /media-enc itself, so _replaced-mkv/ stays hidden.
@@ -41,6 +47,8 @@
 #   CRF / PRESET   x264 quality and speed      (default 19 / medium: DVD sources at ~2.5-3x real time)
 #   THREADS        ffmpeg threads              (default 3, leaves a core for Jellyfin)
 #   BITMAP_SUBS    skip | drop                 (default skip)
+#   RETRY_FAILED   1 = convert titles listed in $WORK/failed.tsv again (default 0: skip them)
+#   MAX_FAILURES   stop after this many failed titles in a row (default 3)
 #   JELLYFIN_API_KEY  optional, starts a library scan when done
 set -euo pipefail
 
@@ -52,6 +60,7 @@ WORK="${WORK:-/opt/streaming/jellyfin/cache/convert}"
 CONTAINER_WORK="/cache/convert"
 CRF="${CRF:-19}"; PRESET="${PRESET:-medium}"; THREADS="${THREADS:-3}"
 BITMAP_SUBS="${BITMAP_SUBS:-skip}"
+RETRY_FAILED="${RETRY_FAILED:-0}"; MAX_FAILURES="${MAX_FAILURES:-3}"
 REPLACED_DIR="_replaced-mkv"
 FFMPEG=(docker exec jellyfin nice -n 10 /usr/lib/jellyfin-ffmpeg/ffmpeg -hide_banner -nostdin -y)
 FFPROBE=(docker exec jellyfin /usr/lib/jellyfin-ffmpeg/ffprobe -v error -print_format json)
@@ -62,10 +71,29 @@ log() { echo "[$(date '+%F %T')] $*"; }
 # (the path goes through ENVIRON, not awk -v, so backslashes in file names are not interpreted)
 is_done() { R="$1" awk -F'\t' '$1 == ENVIRON["R"] { found = 1 } END { exit !found }' "$WORK/state.tsv"; }
 forget() { R="$1" awk -F'\t' '$1 != ENVIRON["R"]' "$WORK/state.tsv" > "$WORK/state.tmp" && mv "$WORK/state.tmp" "$WORK/state.tsv"; }
+# failed.tsv (path, reason, time): titles that failed; later runs skip them unless RETRY_FAILED=1
+is_failed() { R="$1" awk -F'\t' '$1 == ENVIRON["R"] { found = 1 } END { exit !found }' "$WORK/failed.tsv"; }
+forget_failed() { R="$1" awk -F'\t' '$1 != ENVIRON["R"]' "$WORK/failed.tsv" > "$WORK/failed.tmp" && mv "$WORK/failed.tmp" "$WORK/failed.tsv"; }
+# One title failed: record it (with its ffmpeg log) and go on; stop only after MAX_FAILURES in a row.
+# Callers write: || { fail_title "$rel" "<reason>" "<log>"; continue; }
+fail_title() {
+  local rel="$1" reason="${2//[$'\t\n']/ }" logf="${3:-}"
+  TOTAL_FAILED=$((TOTAL_FAILED + 1)); FAILED_IN_A_ROW=$((FAILED_IN_A_ROW + 1))
+  log "FAILED, skipped (the run goes on): $reason: $rel"
+  forget_failed "$rel"
+  printf '%s\t%s\t%s\n' "$rel" "$reason" "$(date -Is)" >> "$WORK/failed.tsv"
+  if [ -n "$logf" ] && [ -s "$logf" ]; then
+    mkdir -p "$WORK/failed-logs"
+    cp "$logf" "$WORK/failed-logs/$(printf '%s' "$rel" | tr -c 'A-Za-z0-9._-' '_').log"
+  fi
+  [ "$FAILED_IN_A_ROW" -lt "$MAX_FAILURES" ] \
+    || die "$FAILED_IN_A_ROW titles failed in a row (MAX_FAILURES=$MAX_FAILURES), so the cause is probably not the files: see $WORK/failed.tsv"
+}
 # The main video stream: the first video stream that is not embedded cover art
 MAIN_VIDEO='[.streams[]|select(.codec_type=="video" and (.disposition.attached_pic//0)==0)][0]'
 
-case "$CMD" in plan|convert|undo) ;; *) sed -n '2,45p' "$0"; exit 2 ;; esac
+case "$CMD" in plan|convert|undo) ;; *) sed -n '2,/^set -euo pipefail$/{/^set -euo pipefail$/!p}' "$0"; exit 2 ;; esac
+case "$MAX_FAILURES" in ''|*[!0-9]*|0) die "MAX_FAILURES must be a whole number above 0" ;; esac
 [ -n "$MEDIA_REMOTE" ] || die "set MEDIA_REMOTE (see: rclone listremotes; it is the remote mounted at $MOUNT)"
 case "$MEDIA_REMOTE" in *:) ;; *) MEDIA_REMOTE="${MEDIA_REMOTE}:" ;; esac
 command -v rclone >/dev/null || die "rclone not found"
@@ -74,7 +102,7 @@ docker ps >/dev/null 2>&1 || die "this user can't run docker: add it to the dock
 docker exec jellyfin test -x /usr/lib/jellyfin-ffmpeg/ffmpeg || die "jellyfin container or its ffmpeg not found"
 mountpoint -q "$MOUNT" || die "$MOUNT is not mounted"
 case "$WORK" in ""|/) die "WORK must be a dedicated folder, not '$WORK'" ;; esac
-mkdir -p "$WORK"; touch "$WORK/state.tsv"
+mkdir -p "$WORK"; touch "$WORK/state.tsv" "$WORK/failed.tsv"
 docker exec jellyfin test -d "$CONTAINER_WORK" || die "$WORK is not visible as $CONTAINER_WORK inside the container"
 
 # ---------------------------------------------------------------------------------------- undo
@@ -98,9 +126,13 @@ mapfile -t FILES < <(cd "$MOUNT" && find "${SCOPE:-.}" -type f -iname '*.mkv' -n
 log "${#FILES[@]} MKV file(s) found under $MOUNT/${SCOPE:-}"
 
 TOTAL_REENCODE_S=0; TOTAL_REMUX=0; TOTAL_SKIP=0; TOTAL_DONE=0
+TOTAL_FAILED=0; TOTAL_PREV_FAILED=0; FAILED_IN_A_ROW=0
 
 for rel in "${FILES[@]}"; do
   if is_done "$rel"; then TOTAL_DONE=$((TOTAL_DONE + 1)); continue; fi
+  if [ "$CMD" = convert ] && [ "$RETRY_FAILED" != 1 ] && is_failed "$rel"; then
+    TOTAL_PREV_FAILED=$((TOTAL_PREV_FAILED + 1)); continue
+  fi
   probe="$("${FFPROBE[@]}" -show_streams -show_format "$CONTAINER_IN/$rel")" || { log "SKIP (ffprobe failed): $rel"; TOTAL_SKIP=$((TOTAL_SKIP + 1)); continue; }
   vcodec="$(jq -r "$MAIN_VIDEO.codec_name // \"none\"" <<<"$probe")"
   vindex="$(jq -r "$MAIN_VIDEO.index // \"\"" <<<"$probe")"
@@ -151,7 +183,7 @@ for rel in "${FILES[@]}"; do
   "${FFMPEG[@]}" -i "$CONTAINER_IN/$rel" -map "0:$vindex" -map '0:a?' -map_metadata 0 -map_chapters 0 \
     "${vargs[@]}" "${aargs[@]}" -threads "$THREADS" \
     -movflags +faststart -max_muxing_queue_size 4096 -f mp4 "$CONTAINER_WORK/job/out.mp4" \
-    > "$job/ffmpeg.log" 2>&1 || { tail -20 "$job/ffmpeg.log"; die "ffmpeg failed on $rel"; }
+    > "$job/ffmpeg.log" 2>&1 || { tail -20 "$job/ffmpeg.log"; fail_title "$rel" "ffmpeg failed" "$job/ffmpeg.log"; continue; }
 
   # Text subtitles -> .srt sidecars named <title>.<lang>[.forced].srt
   si=0
@@ -166,14 +198,16 @@ for rel in "${FILES[@]}"; do
   done < <(jq -r '.streams[]|select(.codec_type=="subtitle")|[.codec_name, (.tags.language // "und"), ((.disposition.forced // 0)|tostring)]|@tsv' <<<"$probe")
 
   # Verify before touching the remote
-  out="$("${FFPROBE[@]}" -show_streams -show_format "$CONTAINER_WORK/job/out.mp4")" || die "ffprobe of the MP4 failed for $rel"
+  out="$("${FFPROBE[@]}" -show_streams -show_format "$CONTAINER_WORK/job/out.mp4")" \
+    || { fail_title "$rel" "ffprobe of the MP4 failed (nothing uploaded)" "$job/ffmpeg.log"; continue; }
   out_v="$(jq -r "$MAIN_VIDEO.codec_name // \"none\"" <<<"$out")"
   out_a="$(jq '[.streams[]|select(.codec_type=="audio")]|length' <<<"$out")"
   out_d="$(jq -r '.format.duration // "0"' <<<"$out")"
   awk -v a="$duration" -v b="$out_d" 'BEGIN{d=a-b; if (d<0) d=-d; exit !(a > 0 && (d <= 2 || d <= a*0.005))}' \
-    || die "duration mismatch for $rel: source $duration s, MP4 $out_d s (nothing uploaded)"
-  [ "$out_v" = h264 ] || die "MP4 video is $out_v, expected h264, for $rel (nothing uploaded)"
-  [ "$out_a" = "$n_audio" ] || die "MP4 has $out_a audio tracks, source has $n_audio, for $rel (nothing uploaded)"
+    || { fail_title "$rel" "duration mismatch: source $duration s, MP4 $out_d s (nothing uploaded)" "$job/ffmpeg.log"; continue; }
+  [ "$out_v" = h264 ] || { fail_title "$rel" "MP4 video is $out_v, expected h264 (nothing uploaded)" "$job/ffmpeg.log"; continue; }
+  [ "$out_a" = "$n_audio" ] \
+    || { fail_title "$rel" "MP4 has $out_a audio tracks, source has $n_audio (nothing uploaded)" "$job/ffmpeg.log"; continue; }
 
   # Upload next to the original, then move the original out of the library (never deleted)
   dir="$(dirname "$rel")"
@@ -185,6 +219,8 @@ for rel in "${FILES[@]}"; do
   printf '%s\t%s\t%s\t%ss\t%s\n' "$rel" "$mode" "$(date -Is)" "$((SECONDS - start))" \
     "$(( $(stat -c %s "$job/out.mp4") / 1048576 )) MB" >> "$WORK/state.tsv"
   log "  done in $((SECONDS - start)) s, $(( $(stat -c %s "$job/out.mp4") / 1048576 )) MB (source $((src_kb / 1024)) MB)"
+  FAILED_IN_A_ROW=0
+  if is_failed "$rel"; then forget_failed "$rel"; fi
   rm -rf "$job"
 done
 
@@ -195,6 +231,10 @@ if [ "$CMD" = plan ]; then
   exit 0
 fi
 
+if [ "$TOTAL_FAILED" -gt 0 ] || [ "$TOTAL_PREV_FAILED" -gt 0 ]; then
+  log "$TOTAL_FAILED title(s) failed in this run, $TOTAL_PREV_FAILED skipped because they failed before:" \
+    "see $WORK/failed.tsv (they stay MKV; RETRY_FAILED=1 tries them again)"
+fi
 log "finished: see $WORK/state.tsv. Jellyfin sees the new files after the mount's next change poll."
 if [ -n "${JELLYFIN_API_KEY:-}" ]; then
   # Header read from stdin, so the key never shows up in the process list

@@ -51,6 +51,7 @@ else
   step "Vitest: unit, data integrity, integration, static security" npm test
 fi
 step "Shell script syntax (scripts/, oracle-vm/)" shell_syntax
+step "convert-library.sh: a failed title is skipped, the run goes on (stubbed)" bash scripts/test-convert-library.sh
 step "Production dependency audit (high and above)" npm audit --omit=dev --audit-level=high
 step "Type check and production build" build
 if [ "$MODE" = full ]; then
