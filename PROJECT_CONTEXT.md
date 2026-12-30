@@ -34,7 +34,8 @@
 ### C. Google Drive Library Layout
 Inside `My Drive > qualiadept_stream`:
 - `Movies/Movie Name (Year)/Movie Name (Year).mp4` (or `.mkv`)
-- `Shows/Show Name (Year)/Season 01/Show Name S01E01.mkv`
+- `Shows/Show Name (Year)/Season 01/Show Name - S01E01 - Episode name.mp4`
+- Format, naming and conversion rules: README.md, section **Adding Movies & Series (Media Format)**. Movies & Shows are served from the encrypted `media-crypt:` remote (`/mnt/media-enc`).
 - *(Note: Raw DVD `VIDEO_TS` / `AUDIO_TS` folders must be converted once to `.mp4` with HandBrake Web Optimized or `.mkv` with MakeMKV before uploading.)*
 
 ---
