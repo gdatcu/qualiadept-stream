@@ -2,6 +2,9 @@
 
 Acest document este lista oficială de verificare pentru toate filmele, serialele și clipurile personale încărcate în **Qualiadept Stream** (`stream.qualiadept.eu` / `media.qualiadept.eu`). Respectarea acestui ghid garantează **pornire în sub 1 secundă (`DirectPlay`)**, **derulare instantanee din Google Drive (`rclone`)** și **0% consum CPU** pe serverul Oracle Cloud ARM64.
 
+> [!IMPORTANT]
+> Pentru bibliotecile **Movies** și **Shows** regulile scurte (ce se urcă așa cum e, ce se convertește și cum, denumiri, conversia pe VM) sunt în [`README.md`](README.md#adding-movies--series-media-format), secțiunea **Adding Movies & Series (Media Format)**. Acolo unde diferă, regula din README se aplică: biblioteca păstrează doar **H.264 8-bit + AAC în `.mp4`**, iar un `.mkv` (chiar și H.264) trece prin ffmpeg la fiecare pornire și derulare (măsurat: ~11.6 s pornire, ~10.9 s derulare, față de 1.1 s / 2.2 s după conversie).
+
 ---
 
 ## 1. „Standardul de Aur” (Recomandarea #1 pentru orice upload)
@@ -85,13 +88,13 @@ Fișierele care respectă această combinație rulează **100% `DirectPlay` nati
 Respectarea structurii de mai jos asigură ordinea exactă a episoadelor și potrivirea automată a subtitrărilor în română:
 
 ```text
-Filme/
+Movies/
 └── Dune Part Two (2024)/
     ├── Dune Part Two (2024).mp4
     ├── Dune Part Two (2024).ro.srt
     └── Dune Part Two (2024).en.srt
 
-Seriale/
+Shows/
 └── Severance (2022)/
     ├── Season 01/
     │   ├── Severance - S01E01.mp4
