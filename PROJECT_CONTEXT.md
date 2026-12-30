@@ -29,6 +29,7 @@
   - **Caddy (`caddy:2-alpine`):** Reverse proxy with automatic Let's Encrypt HTTPS for `media.qualiadept.eu` → `jellyfin:8096`.
   - **Jellyfin (`jellyfin/jellyfin:12.4`, pinned):** Handles user auth, TMDB artwork/metadata, `.mkv` → HLS live remux/transcoding, subtitles (`.vtt`), and watch progress sync (*Continue Watching*).
   - **`rclone` (`rclone-gdrive.service`):** Mounts Google Drive (`gdrive:`) read-only at `/mnt/gdrive` (bind-mounted into Jellyfin at `/media` with `rslave` propagation) using a dedicated Google Cloud OAuth Client (`qualiadept-media`, published/production) and a **70 GB / 48h local SSD VFS cache** (`--vfs-cache-max-size 70G`, `--vfs-cache-max-age 48h`, at least 25 GB kept free).
+  - **Encrypted mounts (`rclone-media-enc.service`, `rclone-vault.service`):** Mount the crypt remotes `media-crypt:` at `/mnt/media-enc` (Movies & Shows libraries) and `vault:` at `/mnt/vault` (Private library) read-only, with `--vfs-cache-mode off`, 8M→128M read chunks and a 1 min change poll.
 
 ### C. Google Drive Library Layout
 Inside `My Drive > qualiadept_stream`:

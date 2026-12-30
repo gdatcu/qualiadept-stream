@@ -49,3 +49,4 @@ Ready-to-use backend config files are in `oracle-vm/`:
 - `oracle-vm/docker-compose.yml` — Jellyfin + Caddy (auto HTTPS)
 - `oracle-vm/Caddyfile` — Reverse proxy for `media.qualiadept.eu`
 - `oracle-vm/rclone-gdrive.service` — Systemd service mounting Google Drive read-only with a 70 GB local SSD cache (48 h max age)
+- `oracle-vm/rclone-media-enc.service` and `oracle-vm/rclone-vault.service` — Systemd services mounting the encrypted `media-crypt:` (Movies & Shows, `/mnt/media-enc`) and `vault:` (`/mnt/vault`) remotes read-only, without a VFS cache. Copies of the VM units: they go in `/etc/systemd/system/`, then `sudo systemctl daemon-reload`

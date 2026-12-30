@@ -93,7 +93,7 @@ fail_title() {
 MAIN_VIDEO='[.streams[]|select(.codec_type=="video" and (.disposition.attached_pic//0)==0)][0]'
 
 case "$CMD" in plan|convert|undo) ;; *) sed -n '2,/^set -euo pipefail$/{/^set -euo pipefail$/!p}' "$0"; exit 2 ;; esac
-case "$MAX_FAILURES" in ''|*[!0-9]*|0) die "MAX_FAILURES must be a whole number above 0" ;; esac
+case "$MAX_FAILURES" in ''|*[!0-9]*|0*) die "MAX_FAILURES must be a whole number above 0, without leading zeros" ;; esac
 [ -n "$MEDIA_REMOTE" ] || die "set MEDIA_REMOTE (see: rclone listremotes; it is the remote mounted at $MOUNT)"
 case "$MEDIA_REMOTE" in *:) ;; *) MEDIA_REMOTE="${MEDIA_REMOTE}:" ;; esac
 command -v rclone >/dev/null || die "rclone not found"

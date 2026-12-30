@@ -32,8 +32,6 @@ build() {
 
 clean_tree() {
   local dirty
-  # tsc -b rewrites the tracked tsconfig.app.tsbuildinfo; that is not a change made by the branch
-  git checkout -- tsconfig.app.tsbuildinfo 2>/dev/null || true
   dirty="$(git status --porcelain)"
   [ -z "$dirty" ] || { echo "The checks left changes in the working tree:"; echo "$dirty"; return 1; }
 }

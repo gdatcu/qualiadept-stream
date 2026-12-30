@@ -3,7 +3,9 @@
 # mountpoint and df are replaced by stubs, so nothing is converted, uploaded or moved.
 # Checks that a title that fails (ffmpeg error, duration mismatch) is recorded in failed.tsv and
 # skipped while the run goes on, that later runs skip it, that RETRY_FAILED=1 tries it again and a
-# success clears it, and that MAX_FAILURES failures in a row stop the run.
+# success clears it, that MAX_FAILURES failures in a row stop the run, that a bad MAX_FAILURES
+# (0, 00) is refused, that a manual `skipped` row in state.tsv is honoured, and that running the
+# script without a command prints its help text.
 #   bash scripts/test-convert-library.sh        (needs bash, jq, GNU coreutils)
 set -uo pipefail
 cd "$(git rev-parse --show-toplevel)" || exit 2
@@ -105,6 +107,26 @@ check "run 5 says why it stopped" has "$T/out.log" "failed in a row"
 echo "--- run 6: a bad MAX_FAILURES is refused"
 run MAX_FAILURES=0
 check "MAX_FAILURES=0 is refused" has "$T/out.log" "MAX_FAILURES must be a whole number"
+run MAX_FAILURES=00
+check "MAX_FAILURES=00 exits non-zero" [ "$RC" -ne 0 ]
+check "MAX_FAILURES=00 is refused" has "$T/out.log" "MAX_FAILURES must be a whole number"
+
+echo "--- run 7: a manual skipped row in state.tsv is honoured"
+head -c 4096 /dev/zero > "$MNT/$D/E05 manual.mkv"
+printf '%s\tskipped\t%s\tmanual-skip\t-\n' "$D/E05 manual.mkv" "$(date -Is)" >> "$WRK/state.tsv"
+run
+check "run 7 exits 0" [ "$RC" -eq 0 ]
+check "no ffmpeg call for the skipped title" bash -c '! grep -qF "E05 manual" "$0"' "$CALLS"
+check "nothing uploaded or moved for the skipped title" no_upload_of "E05 manual"
+check "the skipped row is still in state.tsv" has "$WRK/state.tsv" "$D/E05 manual.mkv"$'\t'"skipped"
+check "the skipped title is not in failed.tsv" bash -c '! grep -qF "E05 manual" "$0"' "$WRK/failed.tsv"
+
+echo "--- run 8: no command prints the help text"
+env PATH="$BIN:$PATH" bash oracle-vm/convert-library.sh > "$T/out.log" 2>&1; RC=$?
+check "no command exits 2" [ "$RC" -eq 2 ]
+check "help text shows the usage" has "$T/out.log" "Usage (on the VM"
+check "help text lists the settings" has "$T/out.log" "MAX_FAILURES   stop after"
+check "help text stops before the code" bash -c '! grep -q "^set -euo pipefail" "$0"' "$T/out.log"
 
 [ "$FAIL" -eq 0 ] && echo "convert-library.sh: all checks passed" || { echo "--- last output"; cat "$T/out.log"; }
 exit $FAIL
