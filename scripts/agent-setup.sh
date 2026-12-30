@@ -16,6 +16,12 @@ npm ci --no-audit --no-fund || { echo "ERROR: npm ci failed"; FAIL=1; }
 # Chromium for the Playwright layers; without system packages if apt is not available
 npx playwright install --with-deps chromium || npx playwright install chromium || { echo "ERROR: Playwright Chromium could not be installed"; FAIL=1; }
 
+# jq for scripts/test-convert-library.sh (best effort: the test says so when it is missing)
+if ! command -v jq > /dev/null; then
+  { sudo -n apt-get update -qq && DEBIAN_FRONTEND=noninteractive sudo -n apt-get install -y -qq jq; } > /dev/null 2>&1 \
+    || echo "WARN: jq is missing and could not be installed; scripts/test-convert-library.sh needs it"
+fi
+
 echo "--- Tool versions"
-node -v; npm -v; npx playwright --version
+node -v; npm -v; npx playwright --version; jq --version || true
 exit $FAIL
