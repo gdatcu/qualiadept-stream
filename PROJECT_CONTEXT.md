@@ -23,16 +23,16 @@
 ### B. Media Backend — Oracle Cloud Always Free VM
 - **Region:** Spain Central (Madrid 3 / `eu-madrid-3`, `AD-1`)
 - **Account Plan:** Upgraded to Pay-As-You-Go (staying strictly within Always Free limits = **$0/month**; $1 monthly budget alert set at 10% / $0.10).
-- **Instance:** `qualiadept-media` (`VM.Standard.A1.Flex`, Canonical Ubuntu 24.04 ARM64, 4 OCPUs, 24 GB RAM, 200 GB boot volume @ 10 VPU, 4 Gbps network, 10 TB/month free outbound traffic).
+- **Instance:** `<vm-hostname>` (`VM.Standard.A1.Flex`, Canonical Ubuntu 24.04 ARM64, 4 OCPUs, 24 GB RAM, 200 GB boot volume @ 10 VPU, 4 Gbps network, 10 TB/month free outbound traffic).
 - **VCN:** `vcn-streaming` (`public subnet-vcn-streaming`), ports `22`, `80`, `443` open in both Oracle Security List and Ubuntu `iptables`.
 - **Services on VM** (configs in `oracle-vm/`):
   - **Caddy (`caddy:2-alpine`):** Reverse proxy with automatic Let's Encrypt HTTPS for `media.qualiadept.eu` → `jellyfin:8096`.
   - **Jellyfin (`jellyfin/jellyfin:12.4`, pinned):** Handles user auth, TMDB artwork/metadata, `.mkv` → HLS live remux/transcoding, subtitles (`.vtt`), and watch progress sync (*Continue Watching*).
-  - **`rclone` (`rclone-gdrive.service`):** Mounts Google Drive (`gdrive:`) read-only at `/mnt/gdrive` (bind-mounted into Jellyfin at `/media` with `rslave` propagation) using a dedicated Google Cloud OAuth Client (`qualiadept-media`, published/production) and a **70 GB / 48h local SSD VFS cache** (`--vfs-cache-max-size 70G`, `--vfs-cache-max-age 48h`, at least 25 GB kept free).
+  - **`rclone` (`rclone-gdrive.service`):** Mounts Google Drive (`gdrive:`) read-only at `/mnt/gdrive` (bind-mounted into Jellyfin at `/media` with `rslave` propagation) using a dedicated Google Cloud OAuth client (published/production) and a **70 GB / 48h local SSD VFS cache** (`--vfs-cache-max-size 70G`, `--vfs-cache-max-age 48h`, at least 25 GB kept free).
   - **Encrypted mounts (`rclone-media-enc.service`, `rclone-vault.service`):** Mount the crypt remotes `media-crypt:` at `/mnt/media-enc` (Movies & Shows libraries) and `vault:` at `/mnt/vault` (Private library) read-only, with `--vfs-cache-mode off`, 8M→128M read chunks and a 1 min change poll.
 
 ### C. Google Drive Library Layout
-Inside `My Drive > qualiadept_stream`:
+Inside `My Drive > <drive-folder>` (real folder names, hosts and users are in the owner's private notes; README.md explains the placeholders):
 - `Movies/Movie Name (Year)/Movie Name (Year).mp4` (or `.mkv`)
 - `Shows/Show Name (Year)/Season 01/Show Name - S01E01 - Episode name.mp4`
 - Format, naming and conversion rules: README.md, section **Adding Movies & Series (Media Format)**. Movies & Shows are served from the encrypted `media-crypt:` remote (`/mnt/media-enc`).
