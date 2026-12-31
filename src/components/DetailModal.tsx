@@ -365,7 +365,7 @@ export const DetailModal: React.FC<DetailModalProps> = ({
   // Pre-warm PlaybackInfo + Direct Play header while user reads details (Netflix-instant Play)
   useEffect(() => {
     if (item.type !== 'Series' && item.type !== 'BoxSet') {
-      prefetchPlaybackInfo(session, item, getRecommendedQuality());
+      prefetchPlaybackInfo(session, item, getRecommendedQuality({ ignoreWifiCeiling: true }));
     }
   }, [session, item]);
 
@@ -409,7 +409,7 @@ export const DetailModal: React.FC<DetailModalProps> = ({
         if (active) {
           setEpisodes(eps);
           if (eps.length > 0) {
-            prefetchPlaybackInfo(session, eps[0], getRecommendedQuality());
+            prefetchPlaybackInfo(session, eps[0], getRecommendedQuality({ ignoreWifiCeiling: true }));
           }
         }
       })
