@@ -77,6 +77,7 @@ import {
   recordStableCeiling,
   subscribeNetworkChange,
 } from '../utils/network';
+import { isInSeekGrace, shouldRecordStableCeiling } from '../utils/stallPolicy';
 import {
   fetchSubtitleCues,
   getActiveSubtitleLines,
@@ -226,6 +227,9 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   const tvDirectQualityBtnRef = useRef<HTMLButtonElement>(null);
   const lastAdaptTsRef = useRef(0);
   const lastSeekTsRef = useRef(0);
+  // False from a manual seek until playback resumes (`playing`): a Direct Play seek on a cold Drive file
+  // can take ~6 s, which is server latency, not a bandwidth problem
+  const seekSettledRef = useRef(true);
   const streamStartedAtRef = useRef(0);
   const stallTimestampsRef = useRef<number[]>([]);
   const hasStartedPlayingRef = useRef(false);
@@ -235,7 +239,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   const offlineRevokeRef = useRef<(() => void) | null>(null);
 
   const [quality, setQuality] = useState<QualityPreset>(() =>
-    isTv ? 'auto' : getRecommendedQuality()
+    isTv ? 'auto' : getRecommendedQuality({ ignoreWifiCeiling: true })
   );
   const [autoStability, setAutoStability] = useState(() => !isTv);
   const [bufferAheadSec, setBufferAheadSec] = useState(0);
@@ -458,6 +462,17 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   qualityRef.current = quality;
   const playbackRef = useRef<PlaybackInfo | null>(playback);
   playbackRef.current = playback;
+  // Stalls right after a manual seek don't count: 3 s, or in Direct Play up to 15 s until playback resumes
+  const isSeekGraceActive = useCallback(
+    () =>
+      isInSeekGrace({
+        now: Date.now(),
+        lastSeekTs: lastSeekTsRef.current,
+        isDirectPlay: Boolean(playbackRef.current && !playbackRef.current.isHls),
+        seekSettled: seekSettledRef.current,
+      }),
+    []
+  );
   const streamStatusRef = useRef<string | null>(streamStatus);
   streamStatusRef.current = streamStatus;
 
@@ -501,7 +516,13 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       }
       // Only persist a lower quality ceiling when real mid-playback bandwidth stalls occurred —
       // NEVER poison sessionStorage ceiling on Wi-Fi because of a cold-start or server hiccup at 0:00!
-      if (hasStartedPlayingRef.current) {
+      // A Direct Play stall (e.g. a seek on a cold Drive file) is server latency, not bandwidth: never remembered.
+      if (
+        shouldRecordStableCeiling({
+          hasStartedPlaying: hasStartedPlayingRef.current,
+          isDirectPlay: Boolean(playbackRef.current && !playbackRef.current.isHls),
+        })
+      ) {
         recordStableCeiling(nextQ);
       }
       setQuality(nextQ);
@@ -513,13 +534,13 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     [flashAdaptiveNotice]
   );
 
-  // Records a mid-playback stall (ignoring manual seek transitions within 3s).
+  // Records a mid-playback stall (ignoring manual seek transitions, see isSeekGraceActive).
   // 2 stalls within 90 seconds (e.g. buffering every 20-45s) immediately lowers quality until stable!
   const recordStall = useCallback(
     (reason?: string) => {
       if (!hasStartedPlayingRef.current || castStateRef.current.isConnected) return;
       const now = Date.now();
-      if (now - lastSeekTsRef.current < 3000) return;
+      if (isSeekGraceActive()) return;
 
       const recent = stallTimestampsRef.current.filter((t) => now - t < 90_000);
       // Debounce duplicate waiting + BUFFER_STALLED_ERROR events firing within 2s of each other
@@ -534,7 +555,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
         stepDownQuality(reason || defaultReason);
       }
     },
-    [stepDownQuality]
+    [stepDownQuality, isSeekGraceActive]
   );
 
   // Live network change adaptation across Wi-Fi / 5G / 4G / 3G
@@ -601,7 +622,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     userPausedRef.current = false;
     nextPrefetchedIdRef.current = null;
     if (!manualQualityLockedRef.current) {
-      setQuality(getRecommendedQuality());
+      setQuality(getRecommendedQuality({ ignoreWifiCeiling: true }));
     }
 
     fetchItemDetails(currentSession, currentItem.id).then((d) => {
@@ -1371,8 +1392,8 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       }
 
       const now = Date.now();
-      // Ignore the 3s immediately after a manual timeline seek
-      if (now - lastSeekTsRef.current < 3000) {
+      // Ignore stalls right after a manual timeline seek (3 s; in Direct Play up to 15 s until it resumes)
+      if (isSeekGraceActive()) {
         continuousStallSec = 0;
         lowBufferStreakSec = 0;
         return;
@@ -1415,7 +1436,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     }, 1000);
 
     return () => window.clearInterval(interval);
-  }, [playback, loading, error, stepDownQuality]);
+  }, [playback, loading, error, stepDownQuality, isSeekGraceActive]);
 
   // Loading & stall recovery watchdog:
   // - Gives cold Google Drive Direct Play MP4s enough time (16s-23s) to read moov + resume byte range without premature abort
@@ -1496,7 +1517,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
           video &&
           !video.paused &&
           hasStartedPlayingRef.current &&
-          Date.now() - lastSeekTsRef.current >= 3000
+          !isSeekGraceActive()
         ) {
           if (
             stepDownQuality(
@@ -1609,6 +1630,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     playback,
     stepDownQuality,
     flashAdaptiveNotice,
+    isSeekGraceActive,
   ]);
 
   // Instant automatic recovery when internet returns or after a transient connection drop
@@ -1724,7 +1746,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       prefetchPlaybackInfo(
         session,
         nextEpisode,
-        manualQualityLockedRef.current ? quality : getRecommendedQuality()
+        manualQualityLockedRef.current ? quality : getRecommendedQuality({ ignoreWifiCeiling: true })
       );
     }
   }, [currentTime, duration, nextEpisode, session, quality, loading, error]);
@@ -2692,6 +2714,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
         onPlay={() => setPlaying(true)}
         onPlaying={() => {
           syncDecodedVideoSize();
+          seekSettledRef.current = true;
           hasStartedPlayingRef.current = true;
           autoReconnectCountRef.current = 0;
           if (streamStartedAtRef.current === 0) {
@@ -2707,6 +2730,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
         }}
         onSeeking={() => {
           lastSeekTsRef.current = Date.now();
+          seekSettledRef.current = false;
         }}
         onWaiting={() => {
           if (hasStartedPlayingRef.current) {

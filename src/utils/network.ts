@@ -259,7 +259,16 @@ export function getNextLowerQuality(
  * - On Desktop / Home Wi-Fi: ALWAYS starts on 'auto' (Original) unless Data Saver or an active stall ceiling exists.
  * - On Cellular (4G/5G/3G): adapts intelligently to mobile bandwidth & latency.
  */
-export function getRecommendedQuality(): QualityPreset {
+export interface RecommendedQualityOptions {
+  /**
+   * Opening a new title on Wi-Fi / Ethernet: ignore the remembered stall ceiling, so a title that can
+   * Direct Play is tried at its original quality first (the stability monitor still steps down if it
+   * really stalls). The ceiling keeps applying on cellular and inside the current title.
+   */
+  ignoreWifiCeiling?: boolean;
+}
+
+export function getRecommendedQuality(options: RecommendedQualityOptions = {}): QualityPreset {
   if (isTizenTv()) {
     return 'auto';
   }
@@ -280,7 +289,7 @@ export function getRecommendedQuality(): QualityPreset {
     } else if (measured !== null && measured < 2.5) {
       wifiPick = '480p';
     }
-    if (ceiling && qualityRank(ceiling) < qualityRank(wifiPick)) {
+    if (!options.ignoreWifiCeiling && ceiling && qualityRank(ceiling) < qualityRank(wifiPick)) {
       return ceiling;
     }
     return wifiPick;
