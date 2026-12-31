@@ -2247,31 +2247,47 @@ export async function getCastPlaybackInfo(
   };
 }
 
-// The final position report of the player that is closing (sent while it unmounts), so the app can
-// wait for it before refreshing Continue Watching and the closed title's progress.
-let pendingStopReport: Promise<void> | null = null;
-let lastStopSettledAt = 0;
+// The final position report of each title whose player is closing (sent while it unmounts), so the
+// app can wait for THAT title's report before refreshing Continue Watching and its progress. Kept
+// per title: a slow stop of another title (an earlier close, a quality switch, a cancelled download)
+// must not stand in for the report of the player that is closing now.
+const pendingStopReports = new Map<string, Promise<void>>();
+const stopSettledAt = new Map<string, number>();
+let latestStopReport: Promise<void> | null = null;
+let latestStopSettledAt = 0;
 
 /**
- * Resolves once the player's final position report (/Sessions/Playing/Stopped) has reached the
- * server, so a refresh right after closing the player sees the saved position. A report that has
- * not started yet (the player unmounts just after the close handler runs) is waited for up to
- * graceMs; the whole wait never exceeds timeoutMs and never rejects.
+ * Resolves once the final position report (/Sessions/Playing/Stopped) of itemId (or of the latest
+ * title when itemId is omitted) has reached the server, so a refresh right after closing the player
+ * sees the saved position. A report that has not started yet (the player unmounts just after the
+ * close handler runs) is waited for up to graceMs; a newer report for the same title that starts
+ * while waiting is waited for too. The whole wait never exceeds timeoutMs and never rejects.
  */
-export async function waitForStopReport(graceMs = 500, timeoutMs = 4000): Promise<void> {
+export async function waitForStopReport(
+  itemId?: string,
+  graceMs = 500,
+  timeoutMs = 4000
+): Promise<void> {
   const calledAt = Date.now();
-  while (!pendingStopReport && lastStopSettledAt < calledAt && Date.now() - calledAt < graceMs) {
+  const deadline = calledAt + timeoutMs;
+  const pendingNow = () => (itemId ? pendingStopReports.get(itemId) : latestStopReport) ?? null;
+  const settledAt = () => (itemId ? stopSettledAt.get(itemId) ?? 0 : latestStopSettledAt);
+  while (!pendingNow() && settledAt() < calledAt && Date.now() - calledAt < graceMs) {
     await new Promise((resolve) => setTimeout(resolve, 25));
   }
-  const pending = pendingStopReport;
-  if (!pending) return;
-  await new Promise<void>((resolve) => {
-    const timer = setTimeout(resolve, Math.max(0, calledAt + timeoutMs - Date.now()));
-    pending.then(() => {
-      clearTimeout(timer);
-      resolve();
+  let pending = pendingNow();
+  while (pending && Date.now() < deadline) {
+    const current: Promise<void> = pending;
+    await new Promise<void>((resolve) => {
+      const timer = setTimeout(resolve, Math.max(0, deadline - Date.now()));
+      current.then(() => {
+        clearTimeout(timer);
+        resolve();
+      });
     });
-  });
+    const next = pendingNow();
+    pending = next && next !== current ? next : null;
+  }
 }
 
 export async function reportPlaybackProgress(
@@ -2321,10 +2337,14 @@ export async function reportPlaybackProgress(
     const tracked: Promise<void> = send.then(() => {
       // The cached details still hold the position from before this playback
       itemDetailsCache.delete(`${session.userId}:${itemId}`);
-      lastStopSettledAt = Date.now();
-      if (pendingStopReport === tracked) pendingStopReport = null;
+      const settled = Date.now();
+      stopSettledAt.set(itemId, settled);
+      latestStopSettledAt = settled;
+      if (pendingStopReports.get(itemId) === tracked) pendingStopReports.delete(itemId);
+      if (latestStopReport === tracked) latestStopReport = null;
     });
-    pendingStopReport = tracked;
+    pendingStopReports.set(itemId, tracked);
+    latestStopReport = tracked;
   }
   await send;
 

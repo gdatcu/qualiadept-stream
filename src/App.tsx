@@ -308,7 +308,7 @@ const AppContent: React.FC<AppContentProps> = ({
       // The player sends its final position while it unmounts, after this handler returns: wait for
       // that report, then refresh Continue Watching and the closed title everywhere it is listed, so
       // reopening it offers Resume at the saved position instead of starting over.
-      waitForStopReport()
+      waitForStopReport(closedItemId)
         .then(() =>
           Promise.all([
             fetchResumeItems(activeSession),
