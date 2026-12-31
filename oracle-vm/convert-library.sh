@@ -49,6 +49,9 @@
 #   BITMAP_SUBS    skip | drop                 (default skip)
 #   RETRY_FAILED   1 = convert titles listed in $WORK/failed.tsv again (default 0: skip them)
 #   MAX_FAILURES   stop after this many failed titles in a row (default 3)
+#   TRUST_STREAM_DURATION  1 = check the MP4 against where the source's video and audio really end
+#                  (their last packet), not the container's duration tag; for complete files whose
+#                  tag is wrong (default 0: check against the tag)
 #   JELLYFIN_API_KEY  optional, starts a library scan when done
 set -euo pipefail
 
@@ -61,9 +64,11 @@ CONTAINER_WORK="/cache/convert"
 CRF="${CRF:-19}"; PRESET="${PRESET:-medium}"; THREADS="${THREADS:-3}"
 BITMAP_SUBS="${BITMAP_SUBS:-skip}"
 RETRY_FAILED="${RETRY_FAILED:-0}"; MAX_FAILURES="${MAX_FAILURES:-3}"
+TRUST_STREAM_DURATION="${TRUST_STREAM_DURATION:-0}"
 REPLACED_DIR="_replaced-mkv"
 FFMPEG=(docker exec jellyfin nice -n 10 /usr/lib/jellyfin-ffmpeg/ffmpeg -hide_banner -nostdin -y)
 FFPROBE=(docker exec jellyfin /usr/lib/jellyfin-ffmpeg/ffprobe -v error -print_format json)
+FFPROBE_PKT=(docker exec jellyfin /usr/lib/jellyfin-ffmpeg/ffprobe -v error -show_entries packet=pts_time -of csv=p=0)
 
 die() { echo "ERROR: $*" >&2; exit 1; }
 log() { echo "[$(date '+%F %T')] $*"; }
@@ -89,11 +94,18 @@ fail_title() {
   [ "$FAILED_IN_A_ROW" -lt "$MAX_FAILURES" ] \
     || die "$FAILED_IN_A_ROW titles failed in a row (MAX_FAILURES=$MAX_FAILURES), so the cause is probably not the files: see $WORK/failed.tsv"
 }
+# Where one stream of a file really ends: its largest packet timestamp, in seconds (0 when there is
+# none). Used with TRUST_STREAM_DURATION=1; never fails, so set -e can't stop the run here.
+last_pts() {
+  { "${FFPROBE_PKT[@]}" -select_streams "$1" "$2" 2>/dev/null || true; } \
+    | awk -F, '$1 != "" && $1 != "N/A" && $1 + 0 > m { m = $1 + 0 } END { printf "%.3f", m + 0 }'
+}
 # The main video stream: the first video stream that is not embedded cover art
 MAIN_VIDEO='[.streams[]|select(.codec_type=="video" and (.disposition.attached_pic//0)==0)][0]'
 
 case "$CMD" in plan|convert|undo) ;; *) sed -n '2,/^set -euo pipefail$/{/^set -euo pipefail$/!p}' "$0"; exit 2 ;; esac
 case "$MAX_FAILURES" in ''|*[!0-9]*|0*) die "MAX_FAILURES must be a whole number above 0, without leading zeros" ;; esac
+case "$TRUST_STREAM_DURATION" in 0|1) ;; *) die "TRUST_STREAM_DURATION must be 0 or 1" ;; esac
 [ -n "$MEDIA_REMOTE" ] || die "set MEDIA_REMOTE (see: rclone listremotes; it is the remote mounted at $MOUNT)"
 case "$MEDIA_REMOTE" in *:) ;; *) MEDIA_REMOTE="${MEDIA_REMOTE}:" ;; esac
 command -v rclone >/dev/null || die "rclone not found"
@@ -203,6 +215,17 @@ for rel in "${FILES[@]}"; do
   out_v="$(jq -r "$MAIN_VIDEO.codec_name // \"none\"" <<<"$out")"
   out_a="$(jq '[.streams[]|select(.codec_type=="audio")]|length' <<<"$out")"
   out_d="$(jq -r '.format.duration // "0"' <<<"$out")"
+  if [ "$TRUST_STREAM_DURATION" = 1 ]; then
+    # A complete file can carry a wrong duration tag (two Alphablocks episodes said 652 s and 358 s,
+    # but picture and sound both end at 306 s): check the MP4 against where the source really ends
+    real_d="$(awk -v v="$(last_pts "$vindex" "$CONTAINER_IN/$rel")" -v a="$(last_pts a:0 "$CONTAINER_IN/$rel")" \
+      'BEGIN { m = (v + 0 > a + 0) ? v + 0 : a + 0; printf "%.3f", m }')"
+    if awk -v r="$real_d" 'BEGIN { exit !(r > 0) }'; then
+      awk -v a="$duration" -v b="$real_d" 'BEGIN{d=a-b; if (d<0) d=-d; exit !(d <= 2 || d <= a*0.005)}' \
+        || log "  real length $real_d s (container tag $duration s): checking the MP4 against the real length"
+      duration="$real_d"
+    fi
+  fi
   awk -v a="$duration" -v b="$out_d" 'BEGIN{d=a-b; if (d<0) d=-d; exit !(a > 0 && (d <= 2 || d <= a*0.005))}' \
     || { fail_title "$rel" "duration mismatch: source $duration s, MP4 $out_d s (nothing uploaded)" "$job/ffmpeg.log"; continue; }
   [ "$out_v" = h264 ] || { fail_title "$rel" "MP4 video is $out_v, expected h264 (nothing uploaded)" "$job/ffmpeg.log"; continue; }
