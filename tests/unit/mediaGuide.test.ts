@@ -44,3 +44,60 @@ describe('media format guide (README.md)', () => {
     expect(read('oracle-vm/run-convert.sh')).toContain('convert-library.sh convert');
   });
 });
+
+describe('VM runbook (README.md)', () => {
+  const readme = read('README.md');
+  const start = readme.indexOf('## Operating the VM (runbook)');
+  const end = start >= 0 ? readme.indexOf('\n## ', start + 1) : -1;
+  const runbook = start >= 0 ? readme.slice(start, end > start ? end : undefined) : '';
+
+  it('has the runbook section', () => {
+    expect(start).toBeGreaterThan(-1);
+  });
+
+  it('covers login, tmux, health check, deploys, reboot, Drive limits and removals', () => {
+    for (const step of [
+      'ssh -i "<key file>" <vm-user>@<vm-host>',
+      'Ctrl+B, then D',
+      "tmux new -d -s <name> '<command>; exec bash'",
+      'tmux capture-pane',
+      "systemctl list-units 'rclone*'",
+      'mountpoint',
+      'sudo systemctl daemon-reload',
+      'caddy reload',
+      'docker compose pull && docker compose up -d',
+      '.new && mv',
+      'sudo reboot',
+      'do-release-upgrade',
+      '429',
+      'rclone rcat',
+      'rclone purge',
+      'Scan All Libraries',
+      'Delete segments',
+    ]) {
+      expect(runbook).toContain(step);
+    }
+  });
+
+  it('publishes no server IP address (public repo)', () => {
+    expect(readme).not.toMatch(/\b\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}\b/);
+  });
+});
+
+describe('titles that stay MKV (README.md, section 7)', () => {
+  const readme = read('README.md');
+  const start = readme.indexOf('### 7. Known exceptions (stay MKV)');
+  const end = readme.indexOf('\n---', start);
+  const listed = readme
+    .slice(start, end)
+    .split('\n')
+    .filter((line) => line.startsWith('- '))
+    .join('\n');
+
+  it('lists only the titles still kept as MKV', () => {
+    expect(start).toBeGreaterThan(-1);
+    expect(listed).toContain('Alphablocks (2010) S02E02');
+    expect(listed).not.toContain('Drawn Together');
+    expect(listed).not.toContain('Magic Faraway Tree');
+  });
+});
