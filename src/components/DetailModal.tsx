@@ -757,7 +757,14 @@ export const DetailModal: React.FC<DetailModalProps> = ({
                   {onTogglePlayed && !session.isDemo && (
                     <button
                       data-tv-pill={isTv ? 'true' : undefined}
-                      onClick={() => onTogglePlayed(progressItem)}
+                      onClick={() => {
+                        // The toggle decides from here on: drop the fetched progress (and ignore a
+                        // fetch still in flight), or the page could stay on the old Played state when
+                        // the app's patch equals the stale item it came from.
+                        progressEpochRef.current += 1;
+                        setFreshProgress(null);
+                        onTogglePlayed(progressItem);
+                      }}
                       title={isPlayed ? t.markAsUnplayed : t.markAsPlayed}
                       className={
                         isTv

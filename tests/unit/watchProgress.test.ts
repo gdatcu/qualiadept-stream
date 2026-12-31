@@ -102,7 +102,7 @@ describe('watch progress after closing the player', () => {
 
     const report = reportPlaybackProgress(session, 'item-1', 'src-1', 'ps-1', 612, true, 'stop', 'DirectPlay');
     let waited = false;
-    const wait = waitForStopReport().then(() => {
+    const wait = waitForStopReport('item-1').then(() => {
       waited = true;
     });
     await new Promise((resolve) => setTimeout(resolve, 60));
@@ -132,7 +132,7 @@ describe('watch progress after closing the player', () => {
   it('never blocks the refresh: no report within the grace period, or a report that hangs', async () => {
     vi.useFakeTimers();
     let done = false;
-    const noReport = waitForStopReport(500, 4000).then(() => {
+    const noReport = waitForStopReport('no-report', 500, 4000).then(() => {
       done = true;
     });
     await vi.advanceTimersByTimeAsync(600);
@@ -142,7 +142,7 @@ describe('watch progress after closing the player', () => {
     vi.stubGlobal('fetch', vi.fn(() => new Promise<Response>(() => {})));
     void reportPlaybackProgress(session, 'item-3', 'src-3', 'ps-3', 30, true, 'stop');
     let hungDone = false;
-    const hung = waitForStopReport(500, 4000).then(() => {
+    const hung = waitForStopReport('item-3', 500, 4000).then(() => {
       hungDone = true;
     });
     await vi.advanceTimersByTimeAsync(3000);
@@ -150,6 +150,38 @@ describe('watch progress after closing the player', () => {
     await vi.advanceTimersByTimeAsync(1100);
     await hung;
     expect(hungDone).toBe(true);
+  });
+
+  it("waits for the closing title's own report, not a slow stop of another title", async () => {
+    vi.useFakeTimers();
+    const releases: Record<string, () => void> = {};
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((_url: string, init?: RequestInit) => {
+        // The DELETE of the server-side encode after a stop has no body
+        if (!init?.body) return Promise.resolve({ ok: true } as Response);
+        const id = JSON.parse(String(init.body)).ItemId as string;
+        return new Promise<Response>((resolve) => {
+          releases[id] = () => resolve({ ok: true } as Response);
+        });
+      })
+    );
+    // An earlier stop of another title is still in flight when this player closes
+    void reportPlaybackProgress(session, 'older', 'src-o', 'ps-o', 40, true, 'stop');
+    let done = false;
+    const wait = waitForStopReport('closing', 500, 4000).then(() => {
+      done = true;
+    });
+    // The closing player's own report starts a moment later, while it unmounts
+    await vi.advanceTimersByTimeAsync(100);
+    void reportPlaybackProgress(session, 'closing', 'src-c', 'ps-c', 900, true, 'stop');
+    releases.older();
+    await vi.advanceTimersByTimeAsync(200);
+    expect(done).toBe(false);
+    releases.closing();
+    await vi.advanceTimersByTimeAsync(50);
+    await wait;
+    expect(done).toBe(true);
   });
 
   it('does not report anything in Demo Mode', async () => {
