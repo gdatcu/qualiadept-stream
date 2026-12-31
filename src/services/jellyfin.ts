@@ -1171,7 +1171,7 @@ export async function fetchItemDetails(
       Studios?: Array<{ Name?: string }>;
       RemoteTrailers?: Array<{ Name?: string; Url?: string }>;
       Chapters?: Array<{ Name?: string; StartPositionTicks?: number; ImageTag?: string }>;
-      UserData?: { Played?: boolean };
+      UserData?: { Played?: boolean; PlaybackPositionTicks?: number; PlayedPercentage?: number };
       People?: Array<{
         Id?: string;
         Name?: string;
@@ -1271,6 +1271,10 @@ export async function fetchItemDetails(
       remoteTrailers,
       chapters,
       isPlayed: Boolean(raw.UserData?.Played),
+      resumePositionSeconds: raw.UserData?.PlaybackPositionTicks
+        ? Math.floor(raw.UserData.PlaybackPositionTicks / 10_000_000)
+        : undefined,
+      playedPercentage: raw.UserData?.PlayedPercentage,
       videoSpec: formatVideoSpec(videoStream),
       videoCodec: videoStream?.Codec?.toLowerCase(),
       audioTracks,
@@ -2243,6 +2247,49 @@ export async function getCastPlaybackInfo(
   };
 }
 
+// The final position report of each title whose player is closing (sent while it unmounts), so the
+// app can wait for THAT title's report before refreshing Continue Watching and its progress. Kept
+// per title: a slow stop of another title (an earlier close, a quality switch, a cancelled download)
+// must not stand in for the report of the player that is closing now.
+const pendingStopReports = new Map<string, Promise<void>>();
+const stopSettledAt = new Map<string, number>();
+let latestStopReport: Promise<void> | null = null;
+let latestStopSettledAt = 0;
+
+/**
+ * Resolves once the final position report (/Sessions/Playing/Stopped) of itemId (or of the latest
+ * title when itemId is omitted) has reached the server, so a refresh right after closing the player
+ * sees the saved position. A report that has not started yet (the player unmounts just after the
+ * close handler runs) is waited for up to graceMs; a newer report for the same title that starts
+ * while waiting is waited for too. The whole wait never exceeds timeoutMs and never rejects.
+ */
+export async function waitForStopReport(
+  itemId?: string,
+  graceMs = 500,
+  timeoutMs = 4000
+): Promise<void> {
+  const calledAt = Date.now();
+  const deadline = calledAt + timeoutMs;
+  const pendingNow = () => (itemId ? pendingStopReports.get(itemId) : latestStopReport) ?? null;
+  const settledAt = () => (itemId ? stopSettledAt.get(itemId) ?? 0 : latestStopSettledAt);
+  while (!pendingNow() && settledAt() < calledAt && Date.now() - calledAt < graceMs) {
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  let pending = pendingNow();
+  while (pending && Date.now() < deadline) {
+    const current: Promise<void> = pending;
+    await new Promise<void>((resolve) => {
+      const timer = setTimeout(resolve, Math.max(0, deadline - Date.now()));
+      current.then(() => {
+        clearTimeout(timer);
+        resolve();
+      });
+    });
+    const next = pendingNow();
+    pending = next && next !== current ? next : null;
+  }
+}
+
 export async function reportPlaybackProgress(
   session: AuthSession,
   itemId: string,
@@ -2250,7 +2297,8 @@ export async function reportPlaybackProgress(
   playSessionId: string,
   positionSeconds: number,
   isPaused: boolean,
-  event: 'start' | 'progress' | 'stop'
+  event: 'start' | 'progress' | 'stop',
+  playMethod: StreamPlayMethod = 'Transcode'
 ): Promise<void> {
   if (session.isDemo) return;
 
@@ -2264,26 +2312,41 @@ export async function reportPlaybackProgress(
   const authHeader = buildAuthHeader(session.accessToken);
   const keepalive = event === 'stop';
 
-  try {
-    await fetch(`${session.serverUrl}${endpoint}`, {
-      method: 'POST',
-      keepalive,
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: authHeader,
-      },
-      body: JSON.stringify({
-        ItemId: itemId,
-        MediaSourceId: mediaSourceId,
-        PlaySessionId: playSessionId,
-        PositionTicks: Math.floor(positionSeconds * 10_000_000),
-        IsPaused: isPaused,
-        PlayMethod: 'Transcode',
-      }),
+  // Non-blocking telemetry: never throws
+  const send: Promise<void> = fetch(`${session.serverUrl}${endpoint}`, {
+    method: 'POST',
+    keepalive,
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: authHeader,
+    },
+    body: JSON.stringify({
+      ItemId: itemId,
+      MediaSourceId: mediaSourceId,
+      PlaySessionId: playSessionId,
+      PositionTicks: Math.floor(positionSeconds * 10_000_000),
+      IsPaused: isPaused,
+      PlayMethod: playMethod,
+    }),
+  }).then(
+    () => undefined,
+    () => undefined
+  );
+
+  if (event === 'stop') {
+    const tracked: Promise<void> = send.then(() => {
+      // The cached details still hold the position from before this playback
+      itemDetailsCache.delete(`${session.userId}:${itemId}`);
+      const settled = Date.now();
+      stopSettledAt.set(itemId, settled);
+      latestStopSettledAt = settled;
+      if (pendingStopReports.get(itemId) === tracked) pendingStopReports.delete(itemId);
+      if (latestStopReport === tracked) latestStopReport = null;
     });
-  } catch {
-    // Non-blocking telemetry
+    pendingStopReports.set(itemId, tracked);
+    latestStopReport = tracked;
   }
+  await send;
 
   // Immediately terminate any server-side FFmpeg process for this PlaySessionId so rapid quality
   // switches or 10-15 family members browsing never leave zombie transcodes filling CPU or cache.
