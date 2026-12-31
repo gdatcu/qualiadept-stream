@@ -6,8 +6,10 @@ import {
   recordStableCeiling,
 } from '../../src/utils/network';
 import {
+  DIRECT_PLAY_LOW_BUFFER_AFTER_SEEK_MS,
   DIRECT_PLAY_SEEK_GRACE_MS,
   SEEK_GRACE_MS,
+  allowLowBufferStepDown,
   isInSeekGrace,
   shouldRecordStableCeiling,
 } from '../../src/utils/stallPolicy';
@@ -51,6 +53,16 @@ describe('stall policy: a slow seek in Direct Play is not a bandwidth stall', ()
     expect(shouldRecordStableCeiling({ hasStartedPlaying: false, isDirectPlay: false })).toBe(false);
   });
 
+  it('waits 30 s after a Direct Play seek before a low buffer lowers the quality', () => {
+    expect(DIRECT_PLAY_LOW_BUFFER_AFTER_SEEK_MS).toBe(30_000);
+    const low = (sinceSeekMs: number, isDirectPlay: boolean, lastSeekTs = T0) =>
+      allowLowBufferStepDown({ now: T0 + sinceSeekMs, lastSeekTs, isDirectPlay });
+    expect(low(8_000, true)).toBe(false);
+    expect(low(31_000, true)).toBe(true);
+    expect(low(8_000, false)).toBe(true);
+    expect(low(500, true, 0)).toBe(true);
+  });
+
   it('a new title on Wi-Fi ignores a remembered ceiling, so it can Direct Play again', () => {
     recordStableCeiling('480p');
     expect(getRecommendedQuality()).toBe('480p');
@@ -66,5 +78,8 @@ describe('stall policy: a slow seek in Direct Play is not a bandwidth stall', ()
     expect(src).toContain('seekSettledRef.current = false');
     expect(src).toContain('seekSettledRef.current = true');
     expect(src.match(/getRecommendedQuality\(\{ ignoreWifiCeiling: true \}\)/g)?.length).toBe(3);
+    expect(src).toContain('allowLowBufferStepDown({');
+    const detail = fs.readFileSync(path.resolve(__dirname, '../../src/components/DetailModal.tsx'), 'utf8');
+    expect(detail).not.toContain('getRecommendedQuality()');
   });
 });

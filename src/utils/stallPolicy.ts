@@ -44,3 +44,25 @@ export function shouldRecordStableCeiling({
 }): boolean {
   return hasStartedPlaying && !isDirectPlay;
 }
+
+/** In Direct Play, the proactive low-buffer step-down waits this long after a seek. */
+export const DIRECT_PLAY_LOW_BUFFER_AFTER_SEEK_MS = 30_000;
+
+/**
+ * Whether a low forward buffer (no stall yet) may lower the quality. In Direct Play the browser
+ * refills its buffer from the file itself: right after a seek on a cold Drive file the cushion stays
+ * low for a while although playback runs (seen 31 Dec 2026 on Hog Wild: playing again 4 s after a
+ * seek to 15:30, then "low buffer cushion" switched it to a 720p transcode). Real stalls still count.
+ */
+export function allowLowBufferStepDown({
+  now,
+  lastSeekTs,
+  isDirectPlay,
+}: {
+  now: number;
+  lastSeekTs: number;
+  isDirectPlay: boolean;
+}): boolean {
+  if (!isDirectPlay || lastSeekTs <= 0) return true;
+  return now - lastSeekTs >= DIRECT_PLAY_LOW_BUFFER_AFTER_SEEK_MS;
+}

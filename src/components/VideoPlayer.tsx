@@ -77,7 +77,11 @@ import {
   recordStableCeiling,
   subscribeNetworkChange,
 } from '../utils/network';
-import { isInSeekGrace, shouldRecordStableCeiling } from '../utils/stallPolicy';
+import {
+  allowLowBufferStepDown,
+  isInSeekGrace,
+  shouldRecordStableCeiling,
+} from '../utils/stallPolicy';
 import {
   fetchSubtitleCues,
   getActiveSubtitleLines,
@@ -1423,7 +1427,14 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
 
         // Trigger C: forward buffer stays critically low (< 3.5s) for 4 consecutive seconds ->
         // step down proactively BEFORE the video pauses to buffer!
-        if (playedLongEnough && farFromEnd && ahead < 3.5) {
+        // In Direct Play the cushion refills slowly for a while after a seek on a cold Drive file, while
+        // playback runs fine, so this proactive rule waits 30 s after a seek there (real stalls still count).
+        const lowBufferCounts = allowLowBufferStepDown({
+          now,
+          lastSeekTs: lastSeekTsRef.current,
+          isDirectPlay: Boolean(playbackRef.current && !playbackRef.current.isHls),
+        });
+        if (playedLongEnough && farFromEnd && ahead < 3.5 && lowBufferCounts) {
           lowBufferStreakSec += 1;
           if (lowBufferStreakSec >= 4) {
             lowBufferStreakSec = 0;
