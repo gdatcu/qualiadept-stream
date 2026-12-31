@@ -58,6 +58,7 @@ describe('VM runbook (README.md)', () => {
   it('covers login, tmux, health check, deploys, reboot, Drive limits and removals', () => {
     for (const step of [
       'ssh -i "<key file>" <vm-user>@<vm-host>',
+      'qualiadept-stream.env',
       'Ctrl+B, then D',
       "tmux new -d -s <name> '<command>; exec bash'",
       'tmux capture-pane',

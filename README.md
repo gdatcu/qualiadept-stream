@@ -19,12 +19,14 @@ Every push to `main` runs `.github/workflows/release-pipeline.yml`: unit, integr
 
 ### One-Time Setup:
 1. In **Hostico cPanel → Domains**, create subdomain **`stream.qualiadept.eu`** (Document Root e.g. `stream.qualiadept.eu` or `public_html/stream`).
-2. In **Hostico cPanel → FTP Accounts**, create an FTP user (e.g. `<ftp-user>`) with **Directory** set directly to that subdomain's folder.
+2. In **Hostico cPanel → FTP Accounts**, create an FTP user (`<ftp-user>`, a dedicated deploy account with a long random password) with **Directory** set directly to that subdomain's folder.
 3. In **GitHub → Settings → Secrets and variables → Actions**, add:
-   - `FTP_SERVER` — your Hostico FTP host (e.g. `<ftp-host>` or your Hostico server hostname)
-   - `FTP_USERNAME` — full FTP username (e.g. `<ftp-user>`)
+   - `FTP_SERVER` — your Hostico FTP host (`<ftp-host>`)
+   - `FTP_USERNAME` — full FTP username (`<ftp-user>`)
    - `FTP_PASSWORD` — FTP password
    - *(Optional)* `FTP_SERVER_DIR` — leave unset if the FTP account is already scoped to the subdomain folder (defaults to `./`).
+
+Values in angle brackets (`<ftp-host>`, `<ftp-user>`, `<vm-host>`, `<vm-hostname>`, `<vm-user>`, `<rw-remote>`, `<drive-folder>`) are placeholders: this repo is public, so the real host names, user names and Drive folders are kept in the owner's private notes and in the VM's own config, never in the repo.
 
 ---
 
@@ -95,7 +97,7 @@ Shows/
 - Episodes: `S01E01` with two digits each, season folders `Season 01`, `Season 02`…
 - Libraries: **Movies** = `/media-enc/Movies`, **Shows** = `/media-enc/Shows`, **Private** = `/vault`.
 - **Never put files in `_replaced-mkv/`** (root of the encrypted remote). It holds the originals the conversion replaced, outside both libraries.
-- Media goes in **through the encrypted remotes**, never with the Google Drive web page (a file put straight into `<drive-folder>/media-enc` is not encrypted, so the mount can't read it). The VM mounts are read-only; from the VM, write with the `gdrive-rw` override, e.g. `rclone copy "<local folder>" "media-crypt,remote='<rw-remote>:<drive-folder>/media-enc':Movies/Title (Year)"`. For the Private library use [`scripts/upload-vault.ps1`](scripts/upload-vault.ps1) (it also fixes faststart).
+- Media goes in **through the encrypted remotes**, never with the Google Drive web page (a file put straight into `<drive-folder>/media-enc` is not encrypted, so the mount can't read it). The VM mounts are read-only; from the VM, write through the read-write Drive remote set in `~/.config/qualiadept-stream.env` (see [Operating the VM, section 1](#operating-the-vm-runbook)), e.g. `. ~/.config/qualiadept-stream.env && rclone copy "<local folder>" "${MEDIA_REMOTE}Movies/Title (Year)"`. For the Private library use [`scripts/upload-vault.ps1`](scripts/upload-vault.ps1) (it also fixes faststart).
 
 ### 4. Check a file before uploading
 
@@ -171,7 +173,7 @@ Removed from the library on 31 Dec 2026 instead of being kept as MKV: **Drawn To
 
 ## Operating the VM (runbook)
 
-The media backend runs on an **Oracle Cloud Always Free VM** (Ubuntu 24.04 ARM64, user `ubuntu`): **Jellyfin** and **Caddy** in Docker, the media from **Google Drive** through `rclone` mounts. CI never touches the VM: the files in `oracle-vm/` are copied there by hand (section 4). Each block below is meant to be pasted **whole** into the ssh window. Converting MKVs is in [Adding Movies & Series, section 5c](#adding-movies--series-media-format).
+The media backend runs on an **Oracle Cloud Always Free VM** (Ubuntu 24.04 ARM64): **Jellyfin** and **Caddy** in Docker, the media from **Google Drive** through `rclone` mounts. CI never touches the VM: the files in `oracle-vm/` are copied there by hand (section 4). Each block below is meant to be pasted **whole** into the ssh window. Converting MKVs is in [Adding Movies & Series, section 5c](#adding-movies--series-media-format).
 
 ### 1. Log in from Windows
 
@@ -185,6 +187,13 @@ The media backend runs on an **Oracle Cloud Always Free VM** (Ubuntu 24.04 ARM64
    Get-ChildItem $HOME -Recurse -Include *.key,*.pem,ssh-key* -ErrorAction SilentlyContinue | Select-Object FullName
    ```
 3. You're in when the last line ends in `<vm-user>@<vm-hostname>:~$`. Paste with a **right-click** in the window.
+
+Once per VM, save the read-write media remote in a private settings file. `run-convert.sh` and the commands below read it, so the real remote and Drive folder never have to be typed into (or copied from) the repo. Fill in the two placeholders from the private notes:
+```bash
+mkdir -p ~/.config && printf '%s\n' "MEDIA_REMOTE=\"media-crypt,remote='<rw-remote>:<drive-folder>/media-enc':\"" > ~/.config/qualiadept-stream.env && chmod 600 ~/.config/qualiadept-stream.env
+. ~/.config/qualiadept-stream.env && echo "$MEDIA_REMOTE"
+```
+`<rw-remote>` is the rclone remote with full Drive access (the mounts use a read-only one), `<drive-folder>` the Drive folder that holds `media-enc`. Writing through the encrypted remote needs this connection-string form: the `RCLONE_CONFIG_…` environment overrides ignore remote names with a hyphen.
 
 - **Frozen window:** press **Enter**, then **`~`** and **`.`**: that closes the connection; log in again. Jobs started in tmux keep running.
 - **The VM clock is UTC**: Bucharest is 2 h ahead in winter (3 h in summer). Log lines and `date` show UTC.
@@ -285,7 +294,7 @@ Wait about 2 minutes, log in again and run the health check (section 3): the rcl
 - Measured 30-31 Dec 2026: files up to about **4.4 GB** uploaded fine; a **13.3 GB** upload failed with 429 after 10 attempts, and one 4.5 GB upload hung for more than an hour. Re-encode very large files smaller before uploading ([Adding Movies & Series, section 5](#adding-movies--series-media-format)).
 - Before a big job, test that Drive accepts writes (a tiny file, one try):
   ```bash
-  R="media-crypt,remote='<rw-remote>:<drive-folder>/media-enc':"
+  . ~/.config/qualiadept-stream.env && R="$MEDIA_REMOTE"
   date | rclone rcat --retries 1 --low-level-retries 1 "${R}_replaced-mkv/.write-test" && rclone deletefile "${R}_replaced-mkv/.write-test" && echo "DRIVE OK"
   ```
   A `NOTICE: … --checksum is in use … falling back to --size-only` line is harmless (encrypted remotes have no shared checksums).
@@ -293,7 +302,7 @@ Wait about 2 minutes, log in again and run the health check (section 3): the rcl
 ### 7. Removing a title from the library
 
 ```bash
-R="media-crypt,remote='<rw-remote>:<drive-folder>/media-enc':"
+. ~/.config/qualiadept-stream.env && R="$MEDIA_REMOTE"
 rclone lsl "${R}Movies/Title (Year)"       # look first: exactly the files you mean?
 rclone purge "${R}Movies/Title (Year)"     # deletes the whole movie folder
 ```
@@ -324,4 +333,4 @@ Ready-to-use backend config files are in `oracle-vm/` (how to deploy them and ru
 - `oracle-vm/rclone-gdrive.service` — Systemd service mounting Google Drive read-only with a 70 GB local SSD cache (48 h max age)
 - `oracle-vm/rclone-media-enc.service` and `oracle-vm/rclone-vault.service` — Systemd services mounting the encrypted `media-crypt:` (Movies & Shows, `/mnt/media-enc`) and `vault:` (`/mnt/vault`) remotes read-only, without a VFS cache. Copies of the VM units: they go in `/etc/systemd/system/`, then `sudo systemctl daemon-reload`
 - `oracle-vm/convert-library.sh` — One-time MKV → MP4 library conversion (see **Adding Movies & Series**, section 5c)
-- `oracle-vm/run-convert.sh` and `oracle-vm/convert-status.sh` — VM helpers that start the conversion in the background with the working settings and show its progress; copy them to `~/` on the VM
+- `oracle-vm/run-convert.sh` and `oracle-vm/convert-status.sh` — VM helpers that start the conversion in the background with the working settings and show its progress; copy them to `~/` on the VM. `run-convert.sh` reads the media remote from `~/.config/qualiadept-stream.env` ([Operating the VM, section 1](#operating-the-vm-runbook))
