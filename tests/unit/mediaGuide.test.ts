@@ -95,11 +95,10 @@ describe('titles that stay MKV (README.md, section 7)', () => {
     .filter((line) => line.startsWith('- '))
     .join('\n');
 
-  it('lists only the titles still kept as MKV', () => {
+  it('says no titles are left as MKV (whole library MP4 since 31 Dec 2026)', () => {
     expect(start).toBeGreaterThan(-1);
-    expect(listed).toContain('Alphablocks (2010) S02E02');
-    expect(listed).not.toContain('Drawn Together');
-    expect(listed).not.toContain('Magic Faraway Tree');
+    expect(readme.slice(start, end)).toContain('the whole library is MP4');
+    expect(listed).toBe('');
   });
 
   it('says how to convert the episodes with a wrong duration tag', () => {

@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Hardens the Oracle Cloud Always Free ARM64 VM (qualiadept-media) for 10-15 family members.
+# Hardens the Oracle Cloud Always Free ARM64 VM (the media server) for 10-15 family members.
 # Prevents disk-full HTTP 500s, zombie FFmpeg pileups, unbounded Docker logs, and silent stalls.
 #
-# Run once via SSH on qualiadept-media:
+# Run once via SSH on the VM:
 #   curl -fsSL https://raw.githubusercontent.com/gdatcu/qualiadept-stream/main/oracle-vm/harden-family-server.sh | bash
 
 set -euo pipefail

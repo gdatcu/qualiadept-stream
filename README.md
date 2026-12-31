@@ -164,8 +164,7 @@ bash ~/convert-status.sh                                    # progress, any time
 
 ### 7. Known exceptions (stay MKV)
 
-These play as before (through ffmpeg) until they are converted by hand:
-- **Alphablocks (2010) S02E02 "In"** and **S02E06 "Cat"**: the container's duration tag is wrong (652 s and 358 s), but picture and sound both end at about 306 s (checked 31 Dec 2026), so the episodes are complete and the 306 s MP4s were right. Convert them with `TRUST_STREAM_DURATION=1 RETRY_FAILED=1` (section 5c, "Wrong duration tag"); S02E02 also has a manual `skipped` row in `state.tsv` to remove first.
+None: since 31 Dec 2026 the whole library is MP4. The last two MKVs, **Alphablocks (2010) S02E02 "In"** and **S02E06 "Cat"**, had a wrong container duration tag (652 s and 358 s, while picture and sound end at about 306 s), so the episodes were complete; they were converted with `TRUST_STREAM_DURATION=1 RETRY_FAILED=1` (section 5c, "Wrong duration tag"). Use the same setting for any new file whose duration tag is wrong. A title you skip on purpose (section 5c) stays MKV and keeps playing through ffmpeg.
 
 Removed from the library on 31 Dec 2026 instead of being kept as MKV: **Drawn Together (2026)** (its 4.5 GB remux upload hung for more than an hour) and **The Magic Faraway Tree (2026)** (Google Drive refused the 13.3 GB MP4 upload with HTTP 429). See [Operating the VM](#operating-the-vm-runbook), sections 6 and 7.
 
@@ -194,6 +193,11 @@ mkdir -p ~/.config && printf '%s\n' "MEDIA_REMOTE=\"media-crypt,remote='<rw-remo
 . ~/.config/qualiadept-stream.env && echo "$MEDIA_REMOTE"
 ```
 `<rw-remote>` is the rclone remote with full Drive access (the mounts use a read-only one), `<drive-folder>` the Drive folder that holds `media-enc`. Writing through the encrypted remote needs this connection-string form: the `RCLONE_CONFIG_…` environment overrides ignore remote names with a hyphen.
+
+The daily backup job (`oracle-vm/setup-backup-and-monitor.sh`) reads its destination from the same file. Add it once, then the setup script offers it as the default (without it, the script asks for one):
+```bash
+printf '%s\n' 'BACKUP_REMOTE="<rw-remote>:<drive-folder>/infra-backups"' >> ~/.config/qualiadept-stream.env
+```
 
 - **Frozen window:** press **Enter**, then **`~`** and **`.`**: that closes the connection; log in again. Jobs started in tmux keep running.
 - **The VM clock is UTC**: Bucharest is 2 h ahead in winter (3 h in summer). Log lines and `date` show UTC.
