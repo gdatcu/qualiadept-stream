@@ -100,4 +100,9 @@ describe('titles that stay MKV (README.md, section 7)', () => {
     expect(listed).not.toContain('Drawn Together');
     expect(listed).not.toContain('Magic Faraway Tree');
   });
+
+  it('says how to convert the episodes with a wrong duration tag', () => {
+    expect(readme.slice(start, end)).toContain('TRUST_STREAM_DURATION=1');
+    expect(read('oracle-vm/convert-library.sh')).toContain('TRUST_STREAM_DURATION');
+  });
 });
