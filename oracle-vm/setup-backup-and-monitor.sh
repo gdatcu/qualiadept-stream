@@ -1,5 +1,8 @@
 #!/usr/bin/env bash
-# Installs daily encrypted backups + internal VM Discord health monitoring on qualiadept-media.
+# Installs daily encrypted backups + internal VM Discord health monitoring on the VM.
+# The default backup destination comes from the private settings file ~/.config/qualiadept-stream.env
+# (BACKUP_REMOTE="<rw-remote>:<drive-folder>/infra-backups", see README "Operating the VM", section 1);
+# QUALIADEPT_ENV overrides the path. Without it, the script asks for a destination.
 # Usage on Oracle VM:
 #   curl -fsSL https://raw.githubusercontent.com/gdatcu/qualiadept-stream/main/oracle-vm/setup-backup-and-monitor.sh -o /tmp/setup-backup-and-monitor.sh && bash /tmp/setup-backup-and-monitor.sh
 
@@ -8,6 +11,11 @@ set -euo pipefail
 RAW_BASE="https://raw.githubusercontent.com/gdatcu/qualiadept-stream/main/oracle-vm"
 ENV_FILE="/etc/default/infra-backup"
 RCLONE_CONF="/home/ubuntu/.config/rclone/rclone.conf"
+SETTINGS_FILE="${QUALIADEPT_ENV:-$HOME/.config/qualiadept-stream.env}"
+BACKUP_REMOTE_DEFAULT=""
+if [ -f "$SETTINGS_FILE" ]; then
+  BACKUP_REMOTE_DEFAULT="$(set +eu; . "$SETTINGS_FILE" >/dev/null 2>&1; printf '%s' "${BACKUP_REMOTE:-}")"
+fi
 
 echo "==> 1. Downloading backup & monitor scripts..."
 curl -fsSL "${RAW_BASE}/backup-infra.sh" | sudo tee /usr/local/bin/backup-infra.sh >/dev/null
@@ -38,11 +46,15 @@ if [ ! -f "$ENV_FILE" ]; then
     echo "Enter rclone destination(s) for backups (space-separated)."
     echo "Examples:"
     echo "  oci-backup:qualiadept-backups"
-    echo "  gdrive-rw:qualiadept_stream/infra-backups"
-    echo "  oci-backup:qualiadept-backups gdrive-rw:qualiadept_stream/infra-backups"
-    read -rp "BACKUP_REMOTES [gdrive-rw:qualiadept_stream/infra-backups]: " REMOTES_INPUT </dev/tty || true
+    echo "  <rw-remote>:<drive-folder>/infra-backups"
+    echo "  oci-backup:qualiadept-backups <rw-remote>:<drive-folder>/infra-backups"
+    read -rp "BACKUP_REMOTES [${BACKUP_REMOTE_DEFAULT:-no default: type one}]: " REMOTES_INPUT </dev/tty || true
   fi
-  REMOTES_INPUT="${REMOTES_INPUT:-gdrive-rw:qualiadept_stream/infra-backups}"
+  REMOTES_INPUT="${REMOTES_INPUT:-$BACKUP_REMOTE_DEFAULT}"
+  if [ -z "$REMOTES_INPUT" ]; then
+    echo "ERROR: no backup destination. Type one, or set BACKUP_REMOTE in ${SETTINGS_FILE} and run this again." >&2
+    exit 1
+  fi
   GEN_PASS=$(openssl rand -base64 32 | tr -d '\n')
 
   sudo tee "$ENV_FILE" >/dev/null <<EOF
