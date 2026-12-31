@@ -79,6 +79,9 @@ export interface MediaItemDetails {
   remoteTrailers: RemoteTrailer[];
   chapters: ChapterItem[];
   isPlayed: boolean;
+  /** Fresh watch progress from Jellyfin's UserData (wins over a cached list item's values) */
+  resumePositionSeconds?: number;
+  playedPercentage?: number;
   videoSpec?: string;
   videoCodec?: string;
   audioTracks: AudioTrack[];

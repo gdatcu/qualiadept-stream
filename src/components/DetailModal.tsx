@@ -65,6 +65,7 @@ import {
   pickPreferredSubtitleTrack,
 } from '../utils/subtitles';
 import { isTizenTv } from '../utils/tvNavigation';
+import { withDetailProgress, type WatchProgress } from '../utils/watchProgress';
 import {
   TranslatedOverview,
   useLocalizedMediaMeta,
@@ -159,6 +160,17 @@ export const DetailModal: React.FC<DetailModalProps> = ({
 
   // Rich Jellyfin metadata (Cast & Crew, Specs, Tracks, Tagline, Tags, Trailers, Similar)
   const [details, setDetails] = useState<MediaItemDetails | null>(null);
+  // Watch progress from the freshly fetched details: the item prop can come from a cached list that
+  // still has the position from before the last playback. Dropped when the item prop's own progress
+  // changes (marked played/unplayed here, or patched by the app), so a fetch started earlier can't
+  // overwrite it.
+  const [freshProgress, setFreshProgress] = useState<WatchProgress | null>(null);
+  const progressEpochRef = useRef(0);
+  useEffect(() => {
+    progressEpochRef.current += 1;
+    setFreshProgress(null);
+  }, [item.id, item.isPlayed, item.resumePositionSeconds, item.playedPercentage]);
+  const progressItem = useMemo(() => withDetailProgress(item, freshProgress), [item, freshProgress]);
   useOfficialRoMetaVersion(lang === 'ro');
   const {
     title: displayTitle,
@@ -227,9 +239,17 @@ export const DetailModal: React.FC<DetailModalProps> = ({
   // Fetch rich item details + similar titles in parallel
   useEffect(() => {
     let active = true;
+    const progressEpoch = progressEpochRef.current;
     fetchItemDetails(session, item.id).then((d) => {
       if (!active || !d) return;
       setDetails(d);
+      if (progressEpoch === progressEpochRef.current) {
+        setFreshProgress({
+          resumePositionSeconds: d.resumePositionSeconds,
+          playedPercentage: d.playedPercentage,
+          isPlayed: d.isPlayed,
+        });
+      }
       setSelectedAudioIndex(d.defaultAudioIndex);
       const activeAudio =
         d.audioTracks.find((a) => a.index === d.defaultAudioIndex) || d.audioTracks[0];
@@ -432,7 +452,7 @@ export const DetailModal: React.FC<DetailModalProps> = ({
     if (item.type === 'Series' && episodes.length > 0) {
       onPlay(episodes[0], { startFromBeginning });
     } else {
-      onPlay(item, buildStartOptions(startFromBeginning));
+      onPlay(progressItem, buildStartOptions(startFromBeginning));
     }
   };
 
@@ -501,8 +521,8 @@ export const DetailModal: React.FC<DetailModalProps> = ({
     : t.play;
 
   const runtimeLabel = formatRuntimeHours(item.runtimeMinutes);
-  const endsAtLabel = formatEndsAt(item.runtimeMinutes, item.resumePositionSeconds);
-  const isPlayed = item.isPlayed ?? details?.isPlayed ?? false;
+  const endsAtLabel = formatEndsAt(item.runtimeMinutes, progressItem.resumePositionSeconds);
+  const isPlayed = progressItem.isPlayed ?? details?.isPlayed ?? false;
   const primaryTrailer = details?.remoteTrailers[0] || null;
   const castPeople = useMemo(
     () => (details?.people || []).filter((p) => p.type === 'Actor' || p.avatarUrl).slice(0, 20),
@@ -693,14 +713,14 @@ export const DetailModal: React.FC<DetailModalProps> = ({
                         ? t.playOffline
                         : item.type === 'Series'
                         ? seriesPlayLabel
-                        : item.resumePositionSeconds
+                        : progressItem.resumePositionSeconds
                         ? t.resume
                         : t.play}
                     </span>
                   </button>
 
                   {/* Play from beginning (when resumable) */}
-                  {item.type !== 'Series' && Boolean(item.resumePositionSeconds) && (
+                  {item.type !== 'Series' && Boolean(progressItem.resumePositionSeconds) && (
                     <button
                       data-tv-pill={isTv ? 'true' : undefined}
                       onClick={() => handlePrimaryPlay(true)}
@@ -737,7 +757,7 @@ export const DetailModal: React.FC<DetailModalProps> = ({
                   {onTogglePlayed && !session.isDemo && (
                     <button
                       data-tv-pill={isTv ? 'true' : undefined}
-                      onClick={() => onTogglePlayed(item)}
+                      onClick={() => onTogglePlayed(progressItem)}
                       title={isPlayed ? t.markAsUnplayed : t.markAsPlayed}
                       className={
                         isTv

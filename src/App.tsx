@@ -19,6 +19,7 @@ import {
   clearCachedLibrary,
   clearSession,
   fetchCollections,
+  fetchItemDetails,
   fetchLibraryItems,
   fetchNextUpEpisodes,
   fetchPersonItems,
@@ -36,6 +37,7 @@ import {
   toggleFavorite,
   togglePlayedStatus,
   verifyAndRefreshSession,
+  waitForStopReport,
 } from './services/jellyfin';
 import {
   listActiveDownloads,
@@ -46,6 +48,7 @@ import { getLocalizedTitleInfo, prefetchOfficialRoMeta } from './services/tmdb';
 import { getCachedTranslation } from './services/translate';
 import { useOfficialRoMetaVersion } from './components/TranslatedOverview';
 import { jellyfinSrcSet } from './utils/images';
+import { patchWatchProgress, withWatchProgress } from './utils/watchProgress';
 import type {
   AuthSession,
   LibraryView,
@@ -297,15 +300,42 @@ const AppContent: React.FC<AppContentProps> = ({
   }, [setSession, setSwitchingProfile]);
 
   const closePlayer = useCallback(() => {
+    const closedItemId = playingItemRef.current?.id;
     setPlayingItem(null);
     setPlayStartOptions(undefined);
     const activeSession = sessionRef.current;
     if (activeSession && !activeSession.isDemo && navigator.onLine !== false) {
-      fetchResumeItems(activeSession)
-        .then((nextResume) => {
+      // The player sends its final position while it unmounts, after this handler returns: wait for
+      // that report, then refresh Continue Watching and the closed title everywhere it is listed, so
+      // reopening it offers Resume at the saved position instead of starting over.
+      waitForStopReport()
+        .then(() =>
+          Promise.all([
+            fetchResumeItems(activeSession),
+            closedItemId ? fetchItemDetails(activeSession, closedItemId) : Promise.resolve(null),
+          ])
+        )
+        .then(([nextResume, fresh]) => {
+          if (sessionRef.current?.userId !== activeSession.userId) return;
           setResumeItems(nextResume);
-          if (itemsRef.current.length > 0) {
-            saveCachedLibrary(activeSession.userId, itemsRef.current, nextResume);
+          let nextItems = itemsRef.current;
+          if (closedItemId && fresh) {
+            nextItems = patchWatchProgress(nextItems, closedItemId, fresh);
+            if (nextItems !== itemsRef.current) {
+              itemsRef.current = nextItems;
+              setItems(nextItems);
+            }
+            setLibraryViewItems((prev) =>
+              prev ? patchWatchProgress(prev, closedItemId, fresh) : prev
+            );
+            setRemoteSearchItems((prev) => patchWatchProgress(prev, closedItemId, fresh));
+            setNextUpItems((prev) => patchWatchProgress(prev, closedItemId, fresh));
+            setSelectedItem((prev) =>
+              prev && prev.id === closedItemId ? withWatchProgress(prev, fresh) : prev
+            );
+          }
+          if (nextItems.length > 0) {
+            saveCachedLibrary(activeSession.userId, nextItems, nextResume);
           }
         })
         .catch((err) => {
