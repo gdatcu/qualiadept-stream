@@ -157,14 +157,162 @@ bash ~/convert-status.sh                                    # progress, any time
 ### 7. Known exceptions (stay MKV)
 
 These play as before (through ffmpeg) and are skipped by the conversion:
-- **Drawn Together (2026)**: the 4.5 GB remux upload hung for more than an hour (Google Drive), skipped by hand on 30 Dec 2026.
 - **Alphablocks (2010) S02E02 "In"** and **S02E06 "Cat"**: the source's duration tag is wrong (652 s vs 306 s, 358 s vs 306 s), so the MP4 fails the duration check.
+
+Removed from the library on 31 Dec 2026 instead of being kept as MKV: **Drawn Together (2026)** (its 4.5 GB remux upload hung for more than an hour) and **The Magic Faraway Tree (2026)** (Google Drive refused the 13.3 GB MP4 upload with HTTP 429). See [Operating the VM](#operating-the-vm-runbook), sections 6 and 7.
+
+---
+
+## Operating the VM (runbook)
+
+The media backend runs on an **Oracle Cloud Always Free VM** (Ubuntu 24.04 ARM64, user `ubuntu`): **Jellyfin** and **Caddy** in Docker, the media from **Google Drive** through `rclone` mounts. CI never touches the VM: the files in `oracle-vm/` are copied there by hand (section 4). Each block below is meant to be pasted **whole** into the ssh window. Converting MKVs is in [Adding Movies & Series, section 5c](#adding-movies--series-media-format).
+
+### 1. Log in from Windows
+
+1. Start menu → type `PowerShell` → Enter.
+2. Log in with your key file:
+   ```powershell
+   ssh -i "<key file>" <vm-user>@<vm-host>
+   ```
+   Don't know where the key is? This lists the candidates:
+   ```powershell
+   Get-ChildItem $HOME -Recurse -Include *.key,*.pem,ssh-key* -ErrorAction SilentlyContinue | Select-Object FullName
+   ```
+3. You're in when the last line ends in `<vm-user>@<vm-hostname>:~$`. Paste with a **right-click** in the window.
+
+- **Frozen window:** press **Enter**, then **`~`** and **`.`**: that closes the connection; log in again. Jobs started in tmux keep running.
+- **The VM clock is UTC**: Bucharest is 2 h ahead in winter (3 h in summer). Log lines and `date` show UTC.
+
+### 2. Normal shell vs tmux (read this first)
+
+|  | Normal ssh shell | Inside tmux |
+| :--- | :--- | :--- |
+| **How to tell** | No bar at the bottom | **Green bar** at the bottom |
+| **When you close the window** | Whatever runs in it **stops** | Keeps running |
+| **Use it for** | Short commands, checks, starting jobs | Long jobs (conversions, big uploads) |
+
+- **Leave tmux with Ctrl+B, then D** (detach). **Never press Ctrl+C** inside tmux unless you want to **stop** the job.
+- Settings made with `export` exist **only in the shell where you typed them**: a variable set in the normal shell is missing inside tmux, and the other way round. So a long job runs from a script that sets its own settings (like `~/run-convert.sh`) and is started **from the normal shell**, detached:
+  ```bash
+  tmux new -d -s <name> '<command>; exec bash'
+  ```
+- Everyday commands:
+  ```bash
+  tmux ls                                                            # sessions ("no server running" = none)
+  tmux capture-pane -pt convert -S -40 | grep -v '^$' | tail -n 20   # read-only peek, doesn't attach
+  tmux attach -t convert                                             # watch live; leave with Ctrl+B, then D
+  tmux kill-session -t convert                                       # stop and remove a session
+  ```
+- `duplicate session: convert` means a session with that name already exists: peek at it, kill it if it's idle, then start again.
+- Never paste a block that starts with `tmux new` (without `-d`): the lines after it run **outside** tmux.
+
+### 3. Health check (read-only, changes nothing)
+
+```bash
+uptime; free -h; df -h / /opt/streaming/jellyfin/cache
+systemctl list-units 'rclone*' --all --no-pager
+for m in /mnt/gdrive /mnt/media-enc /mnt/vault /mnt/afostodata; do mountpoint -q "$m" && echo "OK           $m" || echo "NOT MOUNTED  $m"; done
+docker ps --format 'table {{.Names}}\t{{.Status}}\t{{.Image}}'
+docker exec jellyfin df -h /cache/transcodes
+docker logs --tail 50 jellyfin 2>&1 | grep -iE 'error|warn' | tail -n 15
+docker logs --tail 30 caddy 2>&1 | tail -n 10
+curl -sI https://media.qualiadept.eu | head -n 1
+tmux ls 2>/dev/null || echo "no tmux sessions"
+```
+
+Good output:
+- the four units `rclone-afostodata`, `rclone-gdrive`, `rclone-media-enc`, `rclone-vault` are `loaded active running`, and all four mounts say `OK`;
+- `docker ps`: `jellyfin` is `Up … (healthy)` and `caddy` is `Up …`;
+- `/cache/transcodes` (Jellyfin's 6 GB RAM disk for live transcodes) is well below 100 % (full = playback errors: turn on **Delete segments**, section 8, or restart Jellyfin);
+- disk `/` below about 85 %;
+- `curl` answers `HTTP/2 200` or `HTTP/2 302`;
+- a few Jellyfin warnings are normal; repeated errors about `/media-enc` or `/vault` point to a mount.
+
+Fixing things:
+```bash
+sudo systemctl restart rclone-media-enc.service            # one mount (also rclone-vault, rclone-gdrive, rclone-afostodata)
+journalctl -u rclone-media-enc.service -n 30 --no-pager    # why a mount failed
+cd "$(docker inspect jellyfin --format '{{ index .Config.Labels "com.docker.compose.project.working_dir" }}')" && pwd   # the folder with docker-compose.yml
+docker compose restart jellyfin                            # or: docker compose restart caddy
+```
+**Don't restart Jellyfin while a conversion runs**: `convert-library.sh` uses Jellyfin's own ffmpeg (`docker exec jellyfin …`).
+
+### 4. Deploying a file from `oracle-vm/`
+
+The deploy pipeline never copies these to the VM. Always: download as `.new`, compare, back up, then put it in place.
+
+```bash
+F=Caddyfile; DEST=/opt/streaming/Caddyfile        # set both: the repo file name and where it lives on the VM
+curl -fsSL "https://raw.githubusercontent.com/gdatcu/qualiadept-stream/main/oracle-vm/$F" -o "/tmp/$F.new"
+diff -u "$DEST" "/tmp/$F.new"                      # read it: only the changes you expect?
+sudo cp -a "$DEST" "$DEST.bak-$(date +%Y%m%d)"     # backup next to the original
+sudo cp "/tmp/$F.new" "$DEST"                      # overwrite in place (keeps owner, and the same file for Docker)
+```
+
+| File | Lives on the VM at | Then |
+| :--- | :--- | :--- |
+| `rclone-*.service` | `/etc/systemd/system/` | `sudo systemctl daemon-reload && sudo systemctl restart <unit>` (not while a conversion runs or someone is watching) |
+| `Caddyfile` | `/opt/streaming/Caddyfile` | `docker exec caddy caddy reload --config /etc/caddy/Caddyfile` (if the reload fails, the old config stays active). Overwrite it with `cp`, not `mv`: the container mounts that single file and wouldn't see a replaced one until a restart |
+| `docker-compose.yml` | the folder from section 3 | `docker compose pull && docker compose up -d`. The repo pins Jellyfin to `12.4`; the VM copy may still say `:latest`, so diff first |
+| `convert-library.sh`, `run-convert.sh`, `convert-status.sh` | `~/` | Atomic, safe even while a run is going: `curl -fsSL https://raw.githubusercontent.com/gdatcu/qualiadept-stream/main/oracle-vm/convert-library.sh -o ~/convert-library.sh.new && mv ~/convert-library.sh.new ~/convert-library.sh`. Never `curl -o ~/convert-library.sh` straight over a running script: bash reads a script while it runs it |
+
+### 5. Reboot and updates
+
+Only when **no conversion is running** and nobody is watching.
+
+```bash
+tmux ls 2>/dev/null || echo "no tmux sessions"; bash ~/convert-status.sh
+[ -f /var/run/reboot-required ] && cat /var/run/reboot-required     # is a restart pending?
+sudo apt update && apt list --upgradable
+```
+Then:
+```bash
+sudo apt upgrade        # if it asks about a changed config file, keep the installed version (the default)
+sudo reboot
+```
+Wait about 2 minutes, log in again and run the health check (section 3): the rclone units and both containers start by themselves (`restart: unless-stopped`). **Never run `do-release-upgrade`** (a new Ubuntu release is offered) without a plan: it can break Docker and Jellyfin.
+
+### 6. Google Drive limits
+
+- Big uploads can trigger **HTTP 429** with a Google "Sorry… your computer or network may be sending automated queries" page. Playback keeps working; **writes** are blocked for hours. When it happens, stop and **don't restart big uploads the same day**.
+- `run-convert.sh` uses these throttles; use the same for any big manual `rclone copy`: `RCLONE_DRIVE_CHUNK_SIZE=256M` (far fewer requests per file than the default 8M), `RCLONE_TPSLIMIT=2`, `RCLONE_TPSLIMIT_BURST=1`, `RCLONE_DRIVE_PACER_MIN_SLEEP=500ms`, `RCLONE_RETRIES=10`, `RCLONE_RETRIES_SLEEP=60s`, `RCLONE_LOW_LEVEL_RETRIES=20`.
+- Measured 30-31 Dec 2026: files up to about **4.4 GB** uploaded fine; a **13.3 GB** upload failed with 429 after 10 attempts, and one 4.5 GB upload hung for more than an hour. Re-encode very large files smaller before uploading ([Adding Movies & Series, section 5](#adding-movies--series-media-format)).
+- Before a big job, test that Drive accepts writes (a tiny file, one try):
+  ```bash
+  R="media-crypt,remote='<rw-remote>:<drive-folder>/media-enc':"
+  date | rclone rcat --retries 1 --low-level-retries 1 "${R}_replaced-mkv/.write-test" && rclone deletefile "${R}_replaced-mkv/.write-test" && echo "DRIVE OK"
+  ```
+  A `NOTICE: … --checksum is in use … falling back to --size-only` line is harmless (encrypted remotes have no shared checksums).
+
+### 7. Removing a title from the library
+
+```bash
+R="media-crypt,remote='<rw-remote>:<drive-folder>/media-enc':"
+rclone lsl "${R}Movies/Title (Year)"       # look first: exactly the files you mean?
+rclone purge "${R}Movies/Title (Year)"     # deletes the whole movie folder
+```
+- One episode: `rclone deletefile "${R}Shows/Show (Year)/Season 01/Show - S01E01 - Episode name.mp4"` (and its `.srt` files).
+- Deleted files go to **Google Drive's trash for 30 days**. Their names there are encrypted, so restore through rclone, not the Drive web page.
+- Then **Scan All Libraries** (section 8) so the app stops listing it.
+- A converted title also has its original in `_replaced-mkv/<same path>`. Delete it there only on purpose (`rclone purge "${R}_replaced-mkv/Movies/Title (Year)"`); never delete anything else in `_replaced-mkv/`.
+
+### 8. Jellyfin admin tasks (web)
+
+Open `https://media.qualiadept.eu`, sign in with the admin account, then **Dashboard**:
+- **Libraries → Scan All Libraries**: after adding, converting or removing titles.
+- **Playback → Resume**: Jellyfin saves a watch position only between the minimum (default **5 %**) and maximum (default **90 %**) resume percentage, and only for items longer than the **minimum resume duration** (default **300 s**). Set that to **60 s** so short episodes (about 5 min) keep their position too.
+- **Playback → Transcoding**: tick **Delete segments** (the transcode folder is a 6 GB RAM disk).
+- **Dashboard home → Active devices**, or the player's *Playback Info*: check a title plays as **Direct Play**.
+
+### 9. The app side
+
+Nothing to do on the VM for app changes: `stream.qualiadept.eu` deploys itself from `main` ([Automatic Deployment](#automatic-deployment-to-hostico-streamqualiadepteu)), and installed Android/TV apps read `downloads/app-version.json` and offer the update themselves. The app talks only to `https://media.qualiadept.eu` (Caddy in front of Jellyfin).
 
 ---
 
 ## Oracle VM Configs
 
-Ready-to-use backend config files are in `oracle-vm/`:
+Ready-to-use backend config files are in `oracle-vm/` (how to deploy them and run the VM: [Operating the VM](#operating-the-vm-runbook)):
 - `oracle-vm/docker-compose.yml` — Jellyfin + Caddy (auto HTTPS)
 - `oracle-vm/Caddyfile` — Reverse proxy for `media.qualiadept.eu`
 - `oracle-vm/rclone-gdrive.service` — Systemd service mounting Google Drive read-only with a 70 GB local SSD cache (48 h max age)
