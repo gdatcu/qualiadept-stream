@@ -140,6 +140,12 @@ bash ~/convert-status.sh                                    # progress, any time
 - **Done** when the last lines say `finished:` and "MKVs still in the library" only counts the titles kept as MKV on purpose.
 - **Speed** (30 Dec 2026, `PRESET=veryfast`, 4 threads): remux about **1 min per 240 MB episode**; DVD re-encode about **4 min per 20-min short**, and the MP4 comes out **smaller** than the MPEG-2 source.
 - A title that fails (ffmpeg error, duration mismatch) goes to `/opt/streaming/jellyfin/cache/convert/failed.tsv`, stays MKV, and the run goes on; `RETRY_FAILED=1` tries it again.
+- **Wrong duration tag:** a complete file whose container claims a different length than its picture and sound fails the duration check. Check where they really end (read-only):
+  ```bash
+  f="/media-enc/Shows/Show (Year)/Season 01/Show - S01E01 - Name.mkv"
+  for s in v:0 a:0; do docker exec jellyfin /usr/lib/jellyfin-ffmpeg/ffprobe -v error -select_streams $s -show_entries packet=pts_time -of csv=p=0 "$f" | grep -v N/A | sort -n | tail -1; done
+  ```
+  If both end at the length the failed MP4 had (`failed.tsv` names it), the file is complete: convert it again with `TRUST_STREAM_DURATION=1 RETRY_FAILED=1`. The run then checks the MP4 against where the video and audio really end and logs `real length … s (container tag … s)`. It is off by default, so normal runs keep the strict check against the tag.
 - **Skip a title on purpose** (it stays MKV and keeps playing):
   ```bash
   printf '%s\tskipped\t%s\tmanual\t-\n' "Movies/Title (Year)/Title (Year).mkv" "$(date -Is)" >> /opt/streaming/jellyfin/cache/convert/state.tsv
@@ -156,8 +162,8 @@ bash ~/convert-status.sh                                    # progress, any time
 
 ### 7. Known exceptions (stay MKV)
 
-These play as before (through ffmpeg) and are skipped by the conversion:
-- **Alphablocks (2010) S02E02 "In"** and **S02E06 "Cat"**: the source's duration tag is wrong (652 s vs 306 s, 358 s vs 306 s), so the MP4 fails the duration check.
+These play as before (through ffmpeg) until they are converted by hand:
+- **Alphablocks (2010) S02E02 "In"** and **S02E06 "Cat"**: the container's duration tag is wrong (652 s and 358 s), but picture and sound both end at about 306 s (checked 31 Dec 2026), so the episodes are complete and the 306 s MP4s were right. Convert them with `TRUST_STREAM_DURATION=1 RETRY_FAILED=1` (section 5c, "Wrong duration tag"); S02E02 also has a manual `skipped` row in `state.tsv` to remove first.
 
 Removed from the library on 31 Dec 2026 instead of being kept as MKV: **Drawn Together (2026)** (its 4.5 GB remux upload hung for more than an hour) and **The Magic Faraway Tree (2026)** (Google Drive refused the 13.3 GB MP4 upload with HTTP 429). See [Operating the VM](#operating-the-vm-runbook), sections 6 and 7.
 
