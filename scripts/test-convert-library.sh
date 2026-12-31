@@ -4,8 +4,9 @@
 # Checks that a title that fails (ffmpeg error, duration mismatch) is recorded in failed.tsv and
 # skipped while the run goes on, that later runs skip it, that RETRY_FAILED=1 tries it again and a
 # success clears it, that MAX_FAILURES failures in a row stop the run, that a bad MAX_FAILURES
-# (0, 00) is refused, that a manual `skipped` row in state.tsv is honoured, and that running the
-# script without a command prints its help text.
+# (0, 00) is refused, that a manual `skipped` row in state.tsv is honoured, that running the
+# script without a command prints its help text, and that TRUST_STREAM_DURATION=1 converts a
+# complete file whose container duration tag is wrong (by default it still fails the check).
 #   bash scripts/test-convert-library.sh        (needs bash, jq, GNU coreutils)
 set -uo pipefail
 cd "$(git rev-parse --show-toplevel)" || exit 2
@@ -32,6 +33,14 @@ esac
 last="${!#}"
 case "$1" in
   */ffprobe)
+    # Packet timestamps (TRUST_STREAM_DURATION=1): the *badlen* files really end at 300 s
+    case " $* " in *" packet=pts_time "*)
+      case "$last" in
+        *badlen*) printf '0.000000\nN/A\n150.000000\n%s\n' "${FAKE_BADLEN_REAL:-300.000000}" ;;
+        *) printf '0.000000\n300.000000\n' ;;
+      esac
+      exit 0 ;;
+    esac
     case "$last" in
       /cache/convert/*) d=300 ;;
       *badlen*) d="${FAKE_BADLEN_DURATION:-652}" ;;
@@ -126,7 +135,24 @@ env PATH="$BIN:$PATH" bash oracle-vm/convert-library.sh > "$T/out.log" 2>&1; RC=
 check "no command exits 2" [ "$RC" -eq 2 ]
 check "help text shows the usage" has "$T/out.log" "Usage (on the VM"
 check "help text lists the settings" has "$T/out.log" "MAX_FAILURES   stop after"
+check "help text lists TRUST_STREAM_DURATION" has "$T/out.log" "TRUST_STREAM_DURATION  1 = check"
 check "help text stops before the code" bash -c '! grep -q "^set -euo pipefail" "$0"' "$T/out.log"
+
+echo "--- run 9: a complete file with a wrong duration tag (TRUST_STREAM_DURATION)"
+head -c 4096 /dev/zero > "$MNT/$D/E06 badlen tag.mkv"
+run
+check "run 9a exits 0" [ "$RC" -eq 0 ]
+check "by default the wrong tag still fails the check" has "$WRK/failed.tsv" "$D/E06 badlen tag.mkv"$'\t'"duration mismatch"
+check "nothing uploaded for it by default" no_upload_of "E06 badlen"
+run RETRY_FAILED=1 TRUST_STREAM_DURATION=1
+check "run 9b exits 0" [ "$RC" -eq 0 ]
+check "run 9b logs the real length" has "$T/out.log" "real length 300.000 s (container tag 652 s)"
+check "the title is converted" has "$WRK/state.tsv" "$D/E06 badlen tag.mkv"
+check "the MP4 was uploaded" bash -c 'grep "^rclone copyto" "$0" | grep -qF "E06 badlen tag.mp4"' "$CALLS"
+check "the title left failed.tsv" bash -c '! grep -qF "E06 badlen" "$0"' "$WRK/failed.tsv"
+run TRUST_STREAM_DURATION=yes
+check "a bad TRUST_STREAM_DURATION exits non-zero" [ "$RC" -ne 0 ]
+check "a bad TRUST_STREAM_DURATION is refused" has "$T/out.log" "TRUST_STREAM_DURATION must be 0 or 1"
 
 [ "$FAIL" -eq 0 ] && echo "convert-library.sh: all checks passed" || { echo "--- last output"; cat "$T/out.log"; }
 exit $FAIL
