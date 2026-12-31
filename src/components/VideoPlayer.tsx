@@ -886,7 +886,8 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
         playback.playSessionId,
         initialSeekTarget || video.currentTime,
         false,
-        'start'
+        'start',
+        playback.playMethod
       );
     };
 
@@ -1326,7 +1327,8 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
         playback.playSessionId,
         stopPositionSec,
         true,
-        'stop'
+        'stop',
+        playback.playMethod
       );
     };
     window.addEventListener('pagehide', reportStopOnce);
@@ -1673,7 +1675,8 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
           playback.playSessionId,
           liveCast.currentTime,
           liveCast.isPaused,
-          'progress'
+          'progress',
+          playback.playMethod
         );
         return;
       }
@@ -1686,7 +1689,8 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
         playback.playSessionId,
         video.currentTime,
         video.paused,
-        'progress'
+        'progress',
+        playback.playMethod
       );
     }, 10_000);
     return () => window.clearInterval(id);
