@@ -1,4 +1,5 @@
-import { readFileSync } from 'node:fs';
+import fs from 'node:fs';
+import path from 'node:path';
 import { beforeEach, describe, expect, it } from 'vitest';
 import {
   getRecommendedQuality,
@@ -57,7 +58,7 @@ describe('stall policy: a slow seek in Direct Play is not a bandwidth stall', ()
   });
 
   it('the player uses the policy everywhere a seek stall was judged', () => {
-    const src = readFileSync(new URL('../../src/components/VideoPlayer.tsx', import.meta.url), 'utf8');
+    const src = fs.readFileSync(path.resolve(__dirname, '../../src/components/VideoPlayer.tsx'), 'utf8');
     expect(src).not.toContain('lastSeekTsRef.current < 3000');
     expect(src).not.toContain('lastSeekTsRef.current >= 3000');
     expect(src.match(/isSeekGraceActive\(\)/g)?.length).toBeGreaterThanOrEqual(3);
