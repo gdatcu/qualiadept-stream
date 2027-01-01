@@ -11,16 +11,13 @@ on:
       - '**/*.md'
       - 'oracle-vm/**'
       - 'cloudflare-monitor/**'
+  # No path filter on pull requests: main's ruleset requires the test checks, and a workflow skipped by a
+  # path filter never reports them (the PR would wait forever). Layers 1, 2 & 4 run on every PR (they also
+  # test the public docs and oracle-vm/ scripts); the `changes` job skips the Playwright and Android layers
+  # when every changed file is docs or a hand-deployed server config. A skipped required check counts as passed.
   pull_request:
     branches:
       - main
-    paths-ignore:
-      - 'AGENTS.md'
-      - '.agents/**'
-      # Docs and the hand-deployed server configs don't rebuild the app, the APK or redeploy
-      - '**/*.md'
-      - 'oracle-vm/**'
-      - 'cloudflare-monitor/**'
   workflow_dispatch:
 
 permissions:
@@ -31,6 +28,44 @@ concurrency:
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
+  changes:
+    name: Changed files (code or docs only)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      code: ${{ steps.files.outputs.code }}
+
+    steps:
+      - name: Checkout the PR merge commit and its parents
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+
+      - name: Code or docs only
+        id: files
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT" != "pull_request" ]; then
+            echo "code=true" >> "$GITHUB_OUTPUT"; echo "Not a pull request: every layer runs"; exit 0
+          fi
+          # HEAD is the PR merge commit: ^1 = main, so this is exactly what the PR changes (renames as delete + add)
+          files="$(git diff --name-only --no-renames HEAD^1 HEAD)"
+          printf '%s\n' "$files"
+          code=false
+          [ -n "$files" ] || code=true
+          while IFS= read -r f; do
+            [ -n "$f" ] || continue
+            case "$f" in
+              *.md|LICENSE|.agents/*|oracle-vm/*|cloudflare-monitor/*) ;;
+              *) code=true ;;
+            esac
+          done <<< "$files"
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+          echo "code=$code"
+
   unit-integration-security:
     name: "Layers 1, 2 & 4: Unit, Integration, Static Security & Build"
     runs-on: ubuntu-latest
@@ -85,7 +120,10 @@ jobs:
 
   playwright-e2e-offline-a11y-security:
     name: "Layers 3 & 4: Playwright E2E, Offline PWA, WCAG AA & Runtime Security"
-    needs: unit-integration-security
+    needs: [unit-integration-security, changes]
+    # Skipped only when every file the PR changes is docs or a server config (the changes job); a failed
+    # changes job leaves the output empty, so the layer runs
+    if: ${{ !cancelled() && needs.unit-integration-security.result == 'success' && needs.changes.outputs.code != 'false' }}
     runs-on: ubuntu-latest
 
     steps:
@@ -123,7 +161,9 @@ jobs:
 
   android-apk-and-appium-e2e:
     name: "Layer 5: Android APK Build & Native Appium E2E"
-    needs: unit-integration-security
+    needs: [unit-integration-security, changes]
+    # Same rule as layers 3 & 4
+    if: ${{ !cancelled() && needs.unit-integration-security.result == 'success' && needs.changes.outputs.code != 'false' }}
     runs-on: ubuntu-latest
 
     steps:
