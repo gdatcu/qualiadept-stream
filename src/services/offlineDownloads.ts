@@ -1,4 +1,5 @@
 import {
+  buildAuthHeader,
   getDownloadStreamInfo,
   reportPlaybackProgress,
   type DownloadPresetId,
@@ -207,14 +208,16 @@ async function createPosterThumbnailDataUrl(url: string): Promise<string | undef
 
 async function downloadSubtitles(
   subtitles: SubtitleTrack[],
-  signal: AbortSignal
+  signal: AbortSignal,
+  authHeader: string
 ): Promise<OfflineSubtitleRecord[]> {
   const textSubs = subtitles.filter((s) => s.isText && s.url).slice(0, 6);
   const results: OfflineSubtitleRecord[] = [];
   for (const sub of textSubs) {
     if (signal.aborted) break;
     try {
-      const res = await fetch(sub.url!, { signal });
+      // Subtitle URLs carry no token: it goes in the Authorization header (utils/streamAuth.ts).
+      const res = await fetch(sub.url!, { signal, headers: { Authorization: authHeader } });
       if (!res.ok) continue;
       const vttText = await res.text();
       if (vttText.trim()) {
@@ -268,6 +271,7 @@ export async function startOfflineDownload(
     navigator.storage?.persist?.().catch(() => {});
 
     const info = await getDownloadStreamInfo(session, item, presetId, true);
+    const authHeader = buildAuthHeader(session.accessToken);
     activeSessions.set(item.id, {
       session,
       mediaSourceId: info.mediaSourceId,
@@ -276,9 +280,13 @@ export async function startOfflineDownload(
 
     // Fetch poster thumbnail & subtitles in parallel while stream starts
     const posterPromise = createPosterThumbnailDataUrl(item.backdropUrl || item.posterUrl);
-    const subsPromise = downloadSubtitles(info.subtitles, controller.signal);
+    const subsPromise = downloadSubtitles(info.subtitles, controller.signal, authHeader);
 
-    const res = await fetch(info.downloadUrl, { signal: controller.signal });
+    // In-app download URLs carry no token: it goes in the Authorization header.
+    const res = await fetch(info.downloadUrl, {
+      signal: controller.signal,
+      headers: { Authorization: authHeader },
+    });
     if (!res.ok || !res.body) {
       throw new Error(`Download failed (HTTP ${res.status})`);
     }

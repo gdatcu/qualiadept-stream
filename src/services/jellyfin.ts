@@ -33,6 +33,7 @@ import {
 } from '../utils/subtitles';
 
 import { buildJellyfinImageUrl } from '../utils/images';
+import { stripUrlToken, withUrlToken } from '../utils/streamAuth';
 import { isTizenTv } from '../utils/tvNavigation';
 import { APP_VERSION_NAME, isCapacitorNativeApp } from './appUpdate';
 import {
@@ -1855,14 +1856,12 @@ async function fetchPlaybackInfoUncached(
       if (isText) {
         if (s.DeliveryUrl) {
           const resolved = new URL(s.DeliveryUrl, session.serverUrl);
-          // Ensure WebVTT format and auth token for direct fetch across browsers/CORS
+          // WebVTT for every browser. No token in the URL: fetchSubtitleCues sends the Authorization
+          // header, and Chromecast adds it back with withUrlToken (utils/streamAuth.ts).
           resolved.pathname = resolved.pathname.replace(/\.(srt|ass|ssa|subrip)$/i, '.vtt');
-          if (!resolved.searchParams.has('api_key')) {
-            resolved.searchParams.set('api_key', session.accessToken);
-          }
-          url = resolved.toString();
+          url = stripUrlToken(resolved.toString());
         } else {
-          url = `${session.serverUrl}/Videos/${item.id}/${mediaSourceId}/Subtitles/${s.Index}/0/Stream.vtt?api_key=${token}`;
+          url = `${session.serverUrl}/Videos/${item.id}/${mediaSourceId}/Subtitles/${s.Index}/0/Stream.vtt`;
         }
       }
       return {
@@ -1911,6 +1910,7 @@ async function fetchPlaybackInfoUncached(
 
   if (canDirectPlay) {
     return {
+      // Direct Play is a native <video src>, which cannot send headers, so this URL keeps api_key.
       streamUrl: `${session.serverUrl}/Videos/${item.id}/stream?static=true&mediaSourceId=${mediaSourceId}&api_key=${token}`,
       isHls: false,
       playMethod: 'DirectPlay',
@@ -1960,7 +1960,9 @@ async function fetchPlaybackInfoUncached(
       parsed.searchParams.delete('SubtitleStreamIndex');
       parsed.searchParams.delete('SubtitleMethod');
     }
-    hlsUrl = parsed.toString();
+    // Jellyfin puts the token in TranscodingUrl (ApiKey=). hls.js sends it as the Authorization header
+    // instead (xhrSetup in VideoPlayer); native HLS on iOS Safari adds it back with withUrlToken.
+    hlsUrl = stripUrlToken(parsed.toString());
   } else {
     const audioBitrate = quality === 'auto' || quality === '1080p' ? 256_000 : 192_000;
     const videoBitrate = Math.max(400_000, (preset.videoBitrate ?? 16_000_000) - audioBitrate);
@@ -1977,7 +1979,6 @@ async function fetchPlaybackInfoUncached(
       MinSegments: '1',
       BreakOnNonKeyFrames: 'false',
       DeviceId: getDeviceId(),
-      api_key: session.accessToken,
     });
     if (forceVideoTranscode) {
       hlsParams.set('AllowVideoStreamCopy', 'false');
@@ -2197,6 +2198,8 @@ export async function getCastPlaybackInfo(
     source.SupportsDirectPlay &&
     ['mp4', 'm4v', 'webm'].includes((source.Container || '').toLowerCase());
 
+  // The Chromecast receiver fetches these URLs itself and cannot send headers, so every Cast URL
+  // keeps its token (api_key here, ApiKey in Jellyfin's TranscodingUrl).
   if (canDirectPlay) {
     return {
       streamUrl: `${session.serverUrl}/Videos/${item.id}/stream?static=true&mediaSourceId=${mediaSourceId}&api_key=${token}`,
@@ -2400,7 +2403,10 @@ export async function getDownloadStreamInfo(
 
   const spec = DOWNLOAD_BITRATES[presetId];
   const maxBitrate = spec.bitrate ?? 80_000_000;
-  const token = encodeURIComponent(session.accessToken);
+  // In-app downloads fetch with the Authorization header (offlineDownloads.ts), so their URLs carry no
+  // token. A "save to device" link is downloaded by the browser itself and cannot send headers.
+  const forDevice = (url: string): string =>
+    forInAppPlayer ? url : withUrlToken(url, session.accessToken, session.serverUrl);
 
   const playbackBody: Record<string, unknown> = {
     MaxStreamingBitrate: maxBitrate,
@@ -2494,13 +2500,13 @@ export async function getDownloadStreamInfo(
       codec: s.Codec,
       isDefault: Boolean(s.IsDefault),
       isForced: Boolean(s.IsForced),
-      url: `${session.serverUrl}/Videos/${item.id}/${mediaSourceId}/Subtitles/${s.Index}/0/Stream.vtt?api_key=${token}`,
+      url: `${session.serverUrl}/Videos/${item.id}/${mediaSourceId}/Subtitles/${s.Index}/0/Stream.vtt`,
     }));
 
   // Direct device save of raw Original file
   if (presetId === 'original' && !forInAppPlayer) {
     return {
-      downloadUrl: `${session.serverUrl}/Items/${item.id}/Download?api_key=${token}`,
+      downloadUrl: forDevice(`${session.serverUrl}/Items/${item.id}/Download`),
       playSessionId,
       mediaSourceId,
       container: sourceContainer,
@@ -2520,7 +2526,9 @@ export async function getDownloadStreamInfo(
 
   if (fitsPreset && source.SupportsDirectPlay && isBrowserPlayableContainer) {
     return {
-      downloadUrl: `${session.serverUrl}/Videos/${item.id}/stream.${sourceContainer}?static=true&mediaSourceId=${mediaSourceId}&api_key=${token}`,
+      downloadUrl: forDevice(
+        `${session.serverUrl}/Videos/${item.id}/stream.${sourceContainer}?static=true&mediaSourceId=${mediaSourceId}`
+      ),
       playSessionId,
       mediaSourceId,
       container: sourceContainer,
@@ -2543,7 +2551,7 @@ export async function getDownloadStreamInfo(
     const parsed = new URL(source.TranscodingUrl, session.serverUrl);
     parsed.searchParams.delete('SubtitleStreamIndex');
     parsed.searchParams.delete('SubtitleMethod');
-    downloadUrl = parsed.toString();
+    downloadUrl = forDevice(stripUrlToken(parsed.toString()));
   } else {
     const audioBitrate = 160_000;
     const videoBitrate = Math.max(450_000, (spec.bitrate ?? 8_000_000) - audioBitrate);
@@ -2556,7 +2564,6 @@ export async function getDownloadStreamInfo(
       VideoBitrate: String(videoBitrate),
       TranscodingMaxAudioChannels: '2',
       DeviceId: `${getDeviceId()}-dl`,
-      api_key: session.accessToken,
     });
     if (spec.maxWidth) {
       params.set('MaxWidth', String(spec.maxWidth));
@@ -2564,7 +2571,7 @@ export async function getDownloadStreamInfo(
     if (typeof source.DefaultAudioStreamIndex === 'number') {
       params.set('AudioStreamIndex', String(source.DefaultAudioStreamIndex));
     }
-    downloadUrl = `${session.serverUrl}/Videos/${item.id}/stream.mp4?${params.toString()}`;
+    downloadUrl = forDevice(`${session.serverUrl}/Videos/${item.id}/stream.mp4?${params.toString()}`);
   }
 
   return {
@@ -3064,14 +3071,13 @@ export async function fetchFreshSubtitleTracks(
       : undefined) || raw.MediaSources?.[0];
   const mediaSourceId = source?.Id || preferredMediaSourceId || itemId;
   const streams = source?.MediaStreams || [];
-  const token = encodeURIComponent(session.accessToken);
 
   return streams
     .filter((s) => s.Type === 'Subtitle')
     .map((s) => {
       const isText = Boolean(s.IsTextSubtitleStream);
       const url = isText
-        ? `${session.serverUrl}/Videos/${itemId}/${mediaSourceId}/Subtitles/${s.Index}/0/Stream.vtt?api_key=${token}`
+        ? `${session.serverUrl}/Videos/${itemId}/${mediaSourceId}/Subtitles/${s.Index}/0/Stream.vtt`
         : undefined;
       return {
         index: s.Index,
