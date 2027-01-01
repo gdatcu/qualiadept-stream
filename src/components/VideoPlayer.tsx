@@ -97,6 +97,7 @@ import {
   type SubtitleStyle,
 } from '../utils/subtitles';
 import { localizeTrackLabel, useI18n } from '../i18n';
+import { createHlsAuthXhrSetup, withUrlToken } from '../utils/streamAuth';
 import { isTizenTv } from '../utils/tvNavigation';
 
 type AspectRatioMode = 'auto' | 'cover' | 'zoom' | 'fill';
@@ -967,6 +968,13 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
         fragLoadingRetryDelay: 1200,
         manifestLoadingRetryDelay: 1200,
         levelLoadingRetryDelay: 1200,
+        // The HLS URL carries no token: every playlist and segment request to the Jellyfin server
+        // sends it in the Authorization header instead (utils/streamAuth.ts), other hosts get none.
+        xhrSetup: createHlsAuthXhrSetup(currentSession.serverUrl, () =>
+          !currentSession.isDemo && currentSession.accessToken
+            ? buildAuthHeader(currentSession.accessToken)
+            : undefined
+        ),
       });
       hlsRef.current = hls;
 
@@ -1321,7 +1329,11 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
         setShowControls(true);
       };
 
-      video.src = playback.streamUrl;
+      // A native <video> cannot send headers: Direct Play URLs already carry api_key, native HLS
+      // (iOS Safari, no hls.js) gets it here. Offline blob: URLs and demo streams stay unchanged.
+      video.src = currentSession.isDemo
+        ? playback.streamUrl
+        : withUrlToken(playback.streamUrl, currentSession.accessToken, currentSession.serverUrl);
       video.addEventListener('loadedmetadata', onMetadata, { once: true });
       video.addEventListener('canplay', onCanPlayReady, { once: true });
       video.addEventListener('error', onNativeError, { once: true });
@@ -2101,7 +2113,8 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
           id: s.index,
           label: s.label,
           language: s.language,
-          url: s.url!,
+          // The Chromecast receiver fetches subtitles itself, so it needs the token in the URL.
+          url: session.isDemo ? s.url! : withUrlToken(s.url!, session.accessToken, session.serverUrl),
         }));
 
       return startChromecast({
