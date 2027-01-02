@@ -88,6 +88,8 @@ export interface MediaItemDetails {
   subtitleTracks: SubtitleTrack[];
   defaultAudioIndex: number | null;
   defaultSubtitleIndex: number | null;
+  /** Jellyfin's Trickplay field (per media source, per width); read it with `pickTrickplayInfo` (utils/trickplay.ts) */
+  trickplay?: unknown;
 }
 
 export interface PlaybackStartOptions {

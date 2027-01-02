@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
+  authHeaderFor,
   createHlsAuthXhrSetup,
   isServerUrl,
   stripUrlToken,
@@ -34,6 +35,9 @@ describe('stream auth: the token travels in a header, in the URL only where no h
     expect(isServerUrl('http://media.example.test/Videos/1', SERVER)).toBe(false);
     expect(isServerUrl('https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8', SERVER)).toBe(false);
     expect(isServerUrl('blob:https://stream.example.test/1234', SERVER)).toBe(false);
+    // A blob: URL reports the origin it was created on as its own: the protocol check keeps it out
+    expect(new URL(`blob:${SERVER}/1234`).origin).toBe(SERVER);
+    expect(isServerUrl(`blob:${SERVER}/1234`, SERVER)).toBe(false);
     expect(isServerUrl('hls1/main/0.ts', SERVER)).toBe(false);
     expect(isServerUrl(`${SERVER}/x`, 'not a url')).toBe(false);
   });
@@ -56,10 +60,21 @@ describe('stream auth: the token travels in a header, in the URL only where no h
     const jellyfinKey = `${SERVER}/Videos/1/master.m3u8?ApiKey=tok`;
     expect(withUrlToken(jellyfinKey, 'tok', SERVER)).toBe(jellyfinKey);
     expect(withUrlToken('blob:https://stream.example.test/1234', 'tok', SERVER)).toBe('blob:https://stream.example.test/1234');
+    expect(withUrlToken(`blob:${SERVER}/1234`, 'tok', SERVER)).toBe(`blob:${SERVER}/1234`);
     expect(withUrlToken('https://other.example.test/a.m3u8', 'tok', SERVER)).toBe('https://other.example.test/a.m3u8');
     expect(withUrlToken(direct, '', SERVER)).toBe(direct);
     expect(withUrlToken(direct, undefined, SERVER)).toBe(direct);
     expect(new URL(withUrlToken(direct, 'a&b=c', SERVER)).searchParams.get('api_key')).toBe('a&b=c');
+  });
+
+  it('the Authorization header is for server URLs only', () => {
+    const header = 'MediaBrowser Token="tok"';
+    expect(authHeaderFor(`${SERVER}/Videos/1/Subtitles/2/0/Stream.vtt`, SERVER, header)).toBe(header);
+    expect(authHeaderFor(`${SERVER}/Videos/1/Trickplay/320/0.jpg`, SERVER, header)).toBe(header);
+    expect(authHeaderFor(`blob:${SERVER}/1234`, SERVER, header)).toBeUndefined();
+    expect(authHeaderFor('https://cdn.example.test/sub.vtt', SERVER, header)).toBeUndefined();
+    expect(authHeaderFor('/demo/sub.vtt', SERVER, header)).toBeUndefined();
+    expect(authHeaderFor(`${SERVER}/Videos/1/stream`, SERVER, undefined)).toBeUndefined();
   });
 
   it('hls.js xhrSetup opens the request and sends the header to the server only', () => {
@@ -107,10 +122,35 @@ describe('stream auth: the token travels in a header, in the URL only where no h
     );
     expect(player).toContain('withUrlToken(s.url!, session.accessToken, session.serverUrl)');
     expect(player).toContain('fetchSubtitleCues(selectedSub.url, authHeader,');
+    expect(player).toContain(
+      'authHeaderFor(selectedSub.url, currentSession.serverUrl, buildAuthHeader(currentSession.accessToken))'
+    );
 
     const offline = read('src/services/offlineDownloads.ts');
-    expect(offline).toContain('fetch(sub.url!, { signal, headers: { Authorization: authHeader } })');
-    expect(offline).toMatch(/fetch\(info\.downloadUrl, \{\s+signal: controller\.signal,\s+headers: \{ Authorization: authHeader \},/);
+    expect(offline).toContain(
+      'fetch(sub.url!, { signal, headers: serverAuthHeaders(sub.url!, serverUrl, authHeader) })'
+    );
+    expect(offline).toMatch(
+      /fetch\(info\.downloadUrl, \{\s+signal: controller\.signal,\s+headers: serverAuthHeaders\(info\.downloadUrl, session\.serverUrl, authHeader\),/
+    );
+    expect(offline).toContain('const header = authHeaderFor(url, serverUrl, authHeader);');
+    expect(offline).not.toContain('headers: { Authorization: authHeader }');
     expect(offline).toContain('getDownloadStreamInfo(session, item, presetId, false)');
+  });
+
+  it('media segments and trickplay sheets are fetched with the header, never with a token in the URL', () => {
+    const jellyfin = read('src/services/jellyfin.ts');
+    const segments = jellyfin.slice(jellyfin.indexOf('export async function fetchMediaSegments'));
+    expect(segments.slice(0, 700)).toContain('/MediaSegments/${encodeURIComponent(itemId)}');
+    expect(segments.slice(0, 700)).toContain('headers: { Authorization: buildAuthHeader(session.accessToken) }');
+    const sheets = jellyfin.slice(jellyfin.indexOf('export async function fetchTrickplaySheet'));
+    expect(sheets.slice(0, 1000)).toContain('/Trickplay/${width}/${sheet}.jpg${query}');
+    expect(sheets.slice(0, 1000)).toContain('headers: { Authorization: buildAuthHeader(session.accessToken) }');
+    expect(jellyfin).not.toMatch(/Trickplay[^\n]*api_key/i);
+
+    const player = read('src/components/VideoPlayer.tsx');
+    expect(player).toContain('fetchTrickplaySheet(cacheSession, cacheItemId, info.width, sheet, cacheSourceId)');
+    expect(player).not.toMatch(/Trickplay\/\$\{/);
+    expect(player).toContain('src={previewSheetUrl}');
   });
 });
