@@ -2,9 +2,10 @@
  * Where the Jellyfin access token travels for media requests (plan step C).
  *
  * The app sends it in the `Authorization` header wherever it fetches media itself: hls.js
- * playlists and segments (`createHlsAuthXhrSetup`), subtitle cues (`fetchSubtitleCues`) and
- * in-app offline downloads. Those URLs carry no token, so it stays out of server and proxy
- * logs, the media element and anything copied from it.
+ * playlists and segments (`createHlsAuthXhrSetup`), subtitle cues (`fetchSubtitleCues`), in-app
+ * offline downloads, media segments and trickplay sheets (shown through blob: URLs). Those URLs
+ * carry no token, so it stays out of server and proxy logs, the media element and anything copied
+ * from it. The header itself goes only to the Jellyfin server (`authHeaderFor`).
  *
  * It stays in the URL (`api_key`) only where the client cannot send a header:
  * - a native `<video src>`: Direct Play MP4/WebM, and native HLS on iOS Safari (no MSE, no hls.js);
@@ -28,11 +29,29 @@ function hasUrlToken(parsed: URL): boolean {
   return [...parsed.searchParams.keys()].some((key) => TOKEN_PARAM.test(key));
 }
 
-/** True only for a URL on the Jellyfin server's own origin: the token is never sent anywhere else. */
+/**
+ * True only for a URL on the Jellyfin server's own origin: the token is never sent anywhere else.
+ * The protocol is compared too: a `blob:` URL reports the origin it was created on as its own, so
+ * `blob:https://<server>/…` must not count as the server.
+ */
 export function isServerUrl(url: string, serverUrl: string): boolean {
   const target = parseAbsolute(url);
   const server = parseAbsolute(serverUrl);
-  return Boolean(target && server && target.origin === server.origin);
+  return Boolean(
+    target && server && target.protocol === server.protocol && target.origin === server.origin
+  );
+}
+
+/**
+ * The Authorization header value to send with a fetch of `url`: the header for a URL on the Jellyfin
+ * server, undefined for anything else (offline blob: tracks, demo files, other hosts).
+ */
+export function authHeaderFor(
+  url: string,
+  serverUrl: string,
+  header: string | undefined
+): string | undefined {
+  return header && isServerUrl(url, serverUrl) ? header : undefined;
 }
 
 /** Removes every `api_key` / `ApiKey` query parameter; any other URL is returned unchanged. */

@@ -33,7 +33,8 @@ import {
 } from '../utils/subtitles';
 
 import { buildJellyfinImageUrl } from '../utils/images';
-import { stripUrlToken, withUrlToken } from '../utils/streamAuth';
+import { parseMediaSegments, type MediaSegment } from '../utils/mediaSegments';
+import { authHeaderFor, stripUrlToken, withUrlToken } from '../utils/streamAuth';
 import { isTizenTv } from '../utils/tvNavigation';
 import { APP_VERSION_NAME, isCapacitorNativeApp } from './appUpdate';
 import {
@@ -1184,6 +1185,7 @@ export async function fetchItemDetails(
         Id?: string;
         MediaStreams?: RawMediaStream[];
       }>;
+      Trickplay?: unknown;
     };
 
     const base = session.serverUrl;
@@ -1282,6 +1284,7 @@ export async function fetchItemDetails(
       subtitleTracks,
       defaultAudioIndex: defaultAudio ? defaultAudio.index : null,
       defaultSubtitleIndex: defaultSub ? defaultSub.index : null,
+      trickplay: raw.Trickplay && typeof raw.Trickplay === 'object' ? raw.Trickplay : undefined,
     };
 
     itemDetailsCache.set(cacheKey, { details, ts: Date.now() });
@@ -1401,6 +1404,62 @@ export async function fetchNextEpisode(
       }
     }
     return null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Intro / Outro / Recap ranges written by the Intro Skipper plugin (plan step D). The endpoint needs
+ * auth (401 without), so it gets the Authorization header; empty in Demo Mode or on any error, so the
+ * player simply shows no Skip button.
+ */
+export async function fetchMediaSegments(
+  session: AuthSession,
+  itemId: string
+): Promise<MediaSegment[]> {
+  if (session.isDemo || !session.accessToken) return [];
+  try {
+    const res = await fetchWithRetry(
+      `${session.serverUrl}/MediaSegments/${encodeURIComponent(itemId)}`,
+      {
+        headers: { Authorization: buildAuthHeader(session.accessToken) },
+      },
+      { timeoutMs: 8_000, retries: 1 }
+    );
+    if (!res.ok) return [];
+    return parseMediaSegments(await res.json());
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * One trickplay sheet (a JPEG of tileWidth x tileHeight seek-preview frames, plan step D), fetched with
+ * the Authorization header (401 without). The player turns it into a blob: URL, so the token never
+ * goes into an image URL. Null in Demo Mode, on an error or when the reply is not an image.
+ */
+export async function fetchTrickplaySheet(
+  session: AuthSession,
+  itemId: string,
+  width: number,
+  sheet: number,
+  mediaSourceId?: string
+): Promise<Blob | null> {
+  if (session.isDemo || !session.accessToken) return null;
+  const query = mediaSourceId ? `?${new URLSearchParams({ MediaSourceId: mediaSourceId }).toString()}` : '';
+  try {
+    const res = await fetchWithRetry(
+      `${session.serverUrl}/Videos/${encodeURIComponent(itemId)}/Trickplay/${width}/${sheet}.jpg${query}`,
+      {
+        headers: { Authorization: buildAuthHeader(session.accessToken) },
+      },
+      { timeoutMs: 15_000, retries: 1 }
+    );
+    if (!res.ok) return null;
+    const blob = await res.blob();
+    if (blob.size === 0 || (blob.type && !blob.type.startsWith('image/'))) return null;
+    return blob;
   } catch {
     return null;
   }
@@ -2060,7 +2119,10 @@ export function prefetchPlaybackInfo(
         activeAudioLabel: activeAudio?.label,
       });
       if (preferredSub?.isText && preferredSub.isExternal && preferredSub.url) {
-        prefetchSubtitleCues(preferredSub.url, buildAuthHeader(session.accessToken));
+        prefetchSubtitleCues(
+          preferredSub.url,
+          authHeaderFor(preferredSub.url, session.serverUrl, buildAuthHeader(session.accessToken))
+        );
       }
       return info;
     })

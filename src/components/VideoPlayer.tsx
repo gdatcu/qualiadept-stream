@@ -32,7 +32,9 @@ import {
   buildAuthHeader,
   clearItemCleanTranscode,
   fetchItemDetails,
+  fetchMediaSegments,
   fetchNextEpisode,
+  fetchTrickplaySheet,
   getCastPlaybackInfo,
   getPlaybackInfo,
   markItemNeedsCleanTranscode,
@@ -97,7 +99,15 @@ import {
   type SubtitleStyle,
 } from '../utils/subtitles';
 import { localizeTrackLabel, useI18n } from '../i18n';
-import { createHlsAuthXhrSetup, withUrlToken } from '../utils/streamAuth';
+import { findSkipTarget, getCreditsStartSeconds, type MediaSegment } from '../utils/mediaSegments';
+import { authHeaderFor, createHlsAuthXhrSetup, withUrlToken } from '../utils/streamAuth';
+import {
+  createTrickplaySheetCache,
+  getTrickplayFrame,
+  pickTrickplayInfo,
+  type TrickplayInfo,
+  type TrickplaySheetCache,
+} from '../utils/trickplay';
 import { isTizenTv } from '../utils/tvNavigation';
 
 type AspectRatioMode = 'auto' | 'cover' | 'zoom' | 'fill';
@@ -105,6 +115,11 @@ type RepeatMode = 'none' | 'one';
 type SettingsSubPanel = 'root' | 'quality' | 'aspect' | 'speed' | 'repeat';
 
 const PLAYBACK_SPEEDS = [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2];
+/** Stable empty list, so effects that read the segments don't re-run on every render */
+const NO_SEGMENTS: MediaSegment[] = [];
+/** Seek preview thumbnail width in CSS px (the frames are 320 px wide) */
+const SEEK_PREVIEW_WIDTH = 176;
+const SEEK_PREVIEW_WIDTH_TV = 320;
 
 interface VideoPlayerProps {
   session: AuthSession;
@@ -334,6 +349,24 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   const [nextCountdown, setNextCountdown] = useState<number | null>(null);
   const [nextDismissed, setNextDismissed] = useState(false);
 
+  // Plan step D: Intro Skipper segments (Skip Intro / Skip Credits, credits-based Up Next) and trickplay
+  // seek previews, bound to forItemId like nextEpisodeState so one item's data never shows on the next
+  const [segmentsState, setSegmentsState] = useState<{
+    forItemId: string;
+    segments: MediaSegment[];
+  } | null>(null);
+  const mediaSegments = segmentsState?.forItemId === item.id ? segmentsState.segments : NO_SEGMENTS;
+  const [trickplayState, setTrickplayState] = useState<{ forItemId: string; raw: unknown } | null>(null);
+  const [previewSec, setPreviewSec] = useState<number | null>(null);
+  // Bumped when a trickplay sheet finishes loading, so the preview re-renders with it
+  const [, setTrickplaySheetsLoaded] = useState(0);
+  const trickplayCacheRef = useRef<{ itemId: string; cache: TrickplaySheetCache } | null>(null);
+  const timelineRef = useRef<HTMLDivElement>(null);
+  const scrubbingRef = useRef(false);
+  const previewHideTimerRef = useRef<number | null>(null);
+  const skipBtnRef = useRef<HTMLButtonElement | null>(null);
+  const focusedSkipKeyRef = useRef<string | null>(null);
+
   // Chromecast / AirPlay state
   const [castAvailable, setCastAvailable] = useState(false);
   const [castDeviceName, setCastDeviceName] = useState<string | null>(null);
@@ -377,8 +410,17 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     return () => {
       if (brightnessHudTimerRef.current) window.clearTimeout(brightnessHudTimerRef.current);
       if (adaptiveNoticeTimerRef.current) window.clearTimeout(adaptiveNoticeTimerRef.current);
+      if (previewHideTimerRef.current) window.clearTimeout(previewHideTimerRef.current);
     };
   }, []);
+
+  // One trickplay sheet cache per item: its blob: URLs are revoked when the item changes or the player closes
+  useEffect(() => {
+    return () => {
+      trickplayCacheRef.current?.cache.dispose();
+      trickplayCacheRef.current = null;
+    };
+  }, [item.id]);
 
   useEffect(() => {
     return initCastSdk(setCastAvailable, (nextState) => {
@@ -617,6 +659,9 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     setDecodedSize(null);
     setChapters([]);
     setShowChaptersMenu(false);
+    setPreviewSec(null);
+    scrubbingRef.current = false;
+    focusedSkipKeyRef.current = null;
     setSubtitleOffsetSec(0);
     setStreamStatus(langRef.current === 'ro' ? 'Se pregătește redarea...' : 'Preparing stream...');
     resumeOverrideRef.current = nextInitialTarget;
@@ -630,10 +675,20 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       setQuality(getRecommendedQuality({ ignoreWifiCeiling: true }));
     }
 
-    fetchItemDetails(currentSession, currentItem.id).then((d) => {
-      if (active && d?.chapters?.length) {
+    const detailsItemId = currentItem.id;
+    fetchItemDetails(currentSession, detailsItemId).then((d) => {
+      if (!active || !d) return;
+      if (d.chapters?.length) {
         setChapters(d.chapters);
       }
+      if (d.trickplay) {
+        setTrickplayState({ forItemId: detailsItemId, raw: d.trickplay });
+      }
+    });
+
+    // Skip Intro / Skip Credits and credits-based Up Next (no segments in Demo Mode or on any error)
+    fetchMediaSegments(currentSession, detailsItemId).then((segments) => {
+      if (active) setSegmentsState({ forItemId: detailsItemId, segments });
     });
 
     if (currentItem.type === 'Episode') {
@@ -1760,11 +1815,17 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     [onPlayNext]
   );
 
-  // Pre-warm Next Episode PlaybackInfo 35s before credits finish for instant binge transition
+  // Pre-warm Next Episode PlaybackInfo 35s before the end, or 20s before the end credits start
+  // (Intro Skipper Outro), for an instant binge transition
   useEffect(() => {
     if (!nextEpisode || nextPrefetchedIdRef.current === nextEpisode.id) return;
     if (loading || Boolean(error) || !hasStartedPlayingRef.current) return;
-    if (duration > 40 && currentTime > 5 && duration - currentTime <= 35) {
+    const creditsStart = getCreditsStartSeconds(mediaSegments, duration);
+    if (
+      duration > 40 &&
+      currentTime > 5 &&
+      (duration - currentTime <= 35 || (creditsStart !== null && currentTime >= creditsStart - 20))
+    ) {
       nextPrefetchedIdRef.current = nextEpisode.id;
       prefetchPlaybackInfo(
         session,
@@ -1772,10 +1833,11 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
         manualQualityLockedRef.current ? quality : getRecommendedQuality({ ignoreWifiCeiling: true })
       );
     }
-  }, [currentTime, duration, nextEpisode, session, quality, loading, error]);
+  }, [currentTime, duration, nextEpisode, session, quality, loading, error, mediaSegments]);
 
   // Trigger Auto-Play Next Episode countdown ONLY after the current episode has genuinely played
-  // for >= 3s and live media playback is within the final 15s (never on stale previous-episode state!).
+  // for >= 3s and live media playback is within the final 15s or inside the end credits (an Intro
+  // Skipper Outro that runs to the end of the file), never on stale previous-episode state!
   useEffect(() => {
     if (!nextEpisode || !onPlayNext || nextDismissed || nextCountdown !== null) return;
     if (loading || Boolean(error) || !hasStartedPlayingRef.current) return;
@@ -1789,15 +1851,16 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       ? castStateRef.current.currentTime
       : videoRef.current?.currentTime || 0;
 
+    const creditsStart = getCreditsStartSeconds(mediaSegments, liveDur);
     if (
       Number.isFinite(liveDur) &&
       liveDur > 30 &&
       liveCur > 5 &&
-      liveDur - liveCur <= 15
+      (liveDur - liveCur <= 15 || (creditsStart !== null && liveCur >= creditsStart))
     ) {
       setNextCountdown(10);
     }
-  }, [currentTime, duration, nextEpisode, onPlayNext, nextDismissed, nextCountdown, loading, error, item.id]);
+  }, [currentTime, duration, nextEpisode, onPlayNext, nextDismissed, nextCountdown, loading, error, item.id, mediaSegments]);
 
   // Tick the countdown timer (pausing cleanly while video is paused or buffering)
   useEffect(() => {
@@ -2008,7 +2071,8 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
         e.preventDefault();
         seekBy(-15);
       } else if (e.key === 'Enter' || e.keyCode === 13) {
-        if (!controlsWereVisible && !showSubMenu && !showQualityMenu) {
+        const skipFocused = Boolean(skipBtnRef.current) && document.activeElement === skipBtnRef.current;
+        if (!controlsWereVisible && !showSubMenu && !showQualityMenu && !skipFocused) {
           // First Center/OK press while HUD is hidden: wake HUD & focus Play/Pause
           e.preventDefault();
           window.requestAnimationFrame(() => {
@@ -2292,9 +2356,10 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     const localizedLabel = localizeTrackLabel(selectedSub.label, selectedSub.language, lang);
     const currentSession = sessionRef.current;
 
+    // The header goes to the Jellyfin server only (offline blob: tracks and demo files get none)
     const authHeader =
       !currentSession.isDemo && currentSession.accessToken
-        ? buildAuthHeader(currentSession.accessToken)
+        ? authHeaderFor(selectedSub.url, currentSession.serverUrl, buildAuthHeader(currentSession.accessToken))
         : undefined;
 
     fetchSubtitleCues(selectedSub.url, authHeader, controller.signal, (partialCues) => {
@@ -2634,6 +2699,94 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     Math.min(100, (bufferedEndSec / safeDuration) * 100)
   );
   const volumePct = Math.max(0, Math.min(100, (displayMuted ? 0 : displayVolume) * 100));
+
+  // Plan step D: Skip Intro / Skip Credits. End credits that run to the end of the file get no button:
+  // the Up Next card starts there instead (see the countdown effect).
+  const skipTarget = !loading && !error ? findSkipTarget(mediaSegments, displayCurrentTime, displayDuration) : null;
+  const upNextCardVisible = Boolean(
+    nextEpisode && nextCountdown !== null && !nextDismissed && !loading && onPlayNext
+  );
+  const showSkipButton =
+    Boolean(skipTarget) && !upNextCardVisible && !showSubMenu && !showQualityMenu && !showChaptersMenu;
+  const skipLabel =
+    skipTarget?.kind === 'credits' ? t.skipCredits : skipTarget?.kind === 'recap' ? t.skipRecap : t.skipIntro;
+  const skipKey = skipTarget ? `${item.id}:${skipTarget.kind}:${skipTarget.segment.startSeconds}` : null;
+
+  const skipSegment = (segment: MediaSegment) => {
+    const end = displayDuration > 0 ? Math.min(segment.endSeconds, displayDuration - 0.5) : segment.endSeconds;
+    const target = Math.max(0, end);
+    if (isCasting) {
+      seekChromecast(target);
+    } else {
+      if (videoRef.current) videoRef.current.currentTime = target;
+      setCurrentTime(target);
+    }
+  };
+
+  // Plan step D: trickplay seek previews. Sheets are fetched with the Authorization header into blob:
+  // URLs on the first hover or scrub (never up front), one cache per item.
+  const trickplayInfo: TrickplayInfo | null =
+    trickplayState?.forItemId === item.id
+      ? pickTrickplayInfo(trickplayState.raw, playback?.mediaSourceId)
+      : null;
+
+  const getTrickplayCache = (info: TrickplayInfo): TrickplaySheetCache => {
+    const current = trickplayCacheRef.current;
+    if (current && current.itemId === item.id) return current.cache;
+    current?.cache.dispose();
+    const cacheItemId = item.id;
+    const cacheSession = sessionRef.current;
+    const cacheSourceId = playback?.mediaSourceId;
+    const cache = createTrickplaySheetCache((sheet) =>
+      fetchTrickplaySheet(cacheSession, cacheItemId, info.width, sheet, cacheSourceId)
+    );
+    trickplayCacheRef.current = { itemId: cacheItemId, cache };
+    return cache;
+  };
+
+  const showSeekPreview = (seconds: number, hideAfterMs = 0) => {
+    if (!(displayDuration > 0) || !Number.isFinite(seconds)) return;
+    const clamped = Math.max(0, Math.min(displayDuration, seconds));
+    setPreviewSec(clamped);
+    if (previewHideTimerRef.current) window.clearTimeout(previewHideTimerRef.current);
+    previewHideTimerRef.current =
+      hideAfterMs > 0 ? window.setTimeout(() => setPreviewSec(null), hideAfterMs) : null;
+    if (trickplayInfo) {
+      const { sheet } = getTrickplayFrame(trickplayInfo, clamped);
+      const cache = getTrickplayCache(trickplayInfo);
+      if (!cache.get(sheet)) {
+        cache.load(sheet).then((ok) => {
+          if (ok) setTrickplaySheetsLoaded((n) => n + 1);
+        });
+      }
+    }
+  };
+
+  const hideSeekPreview = () => {
+    if (previewHideTimerRef.current) window.clearTimeout(previewHideTimerRef.current);
+    previewHideTimerRef.current = null;
+    setPreviewSec(null);
+  };
+
+  const showSeekPreviewAtPointer = (clientX: number) => {
+    const rect = timelineRef.current?.getBoundingClientRect();
+    if (!rect || rect.width <= 0) return;
+    const fraction = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+    showSeekPreview(fraction * safeDuration);
+  };
+
+  const previewFrame =
+    previewSec !== null && trickplayInfo ? getTrickplayFrame(trickplayInfo, previewSec) : null;
+  const previewSheetUrl =
+    previewFrame && trickplayCacheRef.current?.itemId === item.id
+      ? trickplayCacheRef.current.cache.get(previewFrame.sheet)
+      : undefined;
+  const previewThumbWidth = isTv ? SEEK_PREVIEW_WIDTH_TV : SEEK_PREVIEW_WIDTH;
+  const previewScale = trickplayInfo ? previewThumbWidth / trickplayInfo.width : 1;
+  const previewThumbHeight = trickplayInfo ? trickplayInfo.height * previewScale : 0;
+  const previewHalfWidth = (trickplayInfo ? previewThumbWidth : 56) / 2;
+  const previewPct =
+    previewSec !== null ? Math.max(0, Math.min(100, (previewSec / safeDuration) * 100)) : 0;
 
   const currentChapter = (() => {
     if (chapters.length === 0) return null;
@@ -3300,6 +3453,46 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
         </div>
       )}
 
+      {/* Plan step D: Skip Intro / Skip Credits (Intro Skipper segments), shown even while the controls are hidden */}
+      {showSkipButton && skipTarget && (
+        <div
+          data-tv-row="skip"
+          className={`absolute z-[45] transition-[bottom] duration-300 ${
+            isTv
+              ? showControls
+                ? 'bottom-60 right-[3.8vw]'
+                : 'bottom-16 right-[3.8vw]'
+              : showControls
+              ? 'bottom-36 right-3 sm:bottom-44 sm:right-6'
+              : 'bottom-10 right-3 sm:bottom-12 sm:right-6'
+          }`}
+        >
+          <button
+            ref={(el) => {
+              skipBtnRef.current = el;
+              // TV: focus the button once per segment, so OK on the remote skips
+              if (el && isTv && skipKey && focusedSkipKeyRef.current !== skipKey) {
+                focusedSkipKeyRef.current = skipKey;
+                window.requestAnimationFrame(() => el.focus());
+              }
+            }}
+            type="button"
+            data-testid="skip-segment"
+            data-tv-pill={isTv ? 'true' : undefined}
+            onClick={(e) => {
+              e.stopPropagation();
+              skipSegment(skipTarget.segment);
+            }}
+            className={`flex items-center gap-2 rounded-xl border border-white/40 bg-black/70 font-bold text-white shadow-2xl backdrop-blur-md transition animate-fade-in hover:bg-white hover:text-obsidian focus:outline-none focus:ring-4 focus:ring-violet-400 ${
+              isTv ? 'px-7 py-4 text-lg' : 'px-4 py-2.5 text-sm'
+            }`}
+          >
+            {skipLabel}
+            <SkipForward className={isTv ? 'h-6 w-6' : 'h-4 w-4'} />
+          </button>
+        </div>
+      )}
+
       {/* Top Overlay Bar */}
       <div
         data-tv-row="top"
@@ -3398,7 +3591,72 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
           <span className={`font-mono font-bold text-white tabular-nums ${isTv ? 'w-16 text-sm' : 'w-11 sm:w-14 text-[11px] sm:text-xs text-fuchsia-300'}`}>
             {formatTime(displayCurrentTime)}
           </span>
-          <div className="group/timeline relative flex flex-1 items-center py-2">
+          <div
+            ref={timelineRef}
+            className="group/timeline relative flex flex-1 items-center py-2"
+            onPointerMove={(e) => {
+              if (e.pointerType === 'mouse' && e.buttons === 0) scrubbingRef.current = false;
+              if (e.pointerType === 'touch' && !scrubbingRef.current) return;
+              showSeekPreviewAtPointer(e.clientX);
+            }}
+            onPointerDown={(e) => {
+              scrubbingRef.current = true;
+              showSeekPreviewAtPointer(e.clientX);
+            }}
+            onPointerUp={(e) => {
+              scrubbingRef.current = false;
+              if (e.pointerType !== 'mouse') hideSeekPreview();
+            }}
+            onPointerCancel={() => {
+              scrubbingRef.current = false;
+              hideSeekPreview();
+            }}
+            onPointerLeave={(e) => {
+              // A mouse drag that leaves the bar keeps its preview until the button is released
+              if (scrubbingRef.current && e.pointerType === 'mouse' && e.buttons !== 0) return;
+              scrubbingRef.current = false;
+              hideSeekPreview();
+            }}
+          >
+            {/* Trickplay seek preview (thumbnail + time) above the hovered / scrubbed position */}
+            {previewSec !== null && displayDuration > 0 && (
+              <div
+                data-testid="seek-preview"
+                aria-hidden="true"
+                className="pointer-events-none absolute bottom-full z-10 mb-2 flex -translate-x-1/2 flex-col items-center"
+                style={{ left: `clamp(${previewHalfWidth}px, ${previewPct}%, calc(100% - ${previewHalfWidth}px))` }}
+              >
+                {trickplayInfo && (
+                  <div
+                    className="relative overflow-hidden rounded-lg border border-white/30 bg-black/80 shadow-2xl"
+                    style={{ width: previewThumbWidth, height: previewThumbHeight }}
+                  >
+                    {previewFrame && previewSheetUrl && (
+                      <img
+                        src={previewSheetUrl}
+                        alt=""
+                        draggable={false}
+                        className="absolute left-0 top-0 block select-none"
+                        style={{
+                          maxWidth: 'none',
+                          width: 'auto',
+                          height: 'auto',
+                          transformOrigin: '0 0',
+                          transform: `translate(${-previewFrame.column * previewThumbWidth}px, ${-previewFrame.row * previewThumbHeight}px) scale(${previewScale})`,
+                        }}
+                      />
+                    )}
+                  </div>
+                )}
+                <span
+                  className={`mt-1 rounded bg-black/85 px-1.5 py-0.5 font-mono font-bold text-white tabular-nums ${
+                    isTv ? 'text-sm' : 'text-[11px]'
+                  }`}
+                >
+                  {formatTime(previewSec)}
+                </span>
+              </div>
+            )}
             {/* Visual 3-layer bar */}
             <div
               className={`relative w-full overflow-hidden rounded-full bg-white/25 transition-all ${
@@ -3455,13 +3713,17 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                 if (e.key === 'ArrowRight') {
                   e.preventDefault();
                   seekBy(15);
+                  showSeekPreview(displayCurrentTime + 15, 1500);
                 } else if (e.key === 'ArrowLeft') {
                   e.preventDefault();
                   seekBy(-15);
+                  showSeekPreview(displayCurrentTime - 15, 1500);
                 }
               }}
+              onBlur={hideSeekPreview}
               onChange={(e) => {
                 const val = Number(e.target.value);
+                if (scrubbingRef.current) showSeekPreview(val);
                 if (isCasting) {
                   seekChromecast(val);
                 } else {
